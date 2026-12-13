@@ -1,0 +1,240 @@
+#include "fs.h"
+
+#include <errno.h>
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+
+static struct timespec now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return ts;
+}
+
+
+// Find a free inode, fill it in, and return its number
+static int alloc_inode(
+    struct fs *fs, 
+    uint32_t mode
+) {
+    for (uint32_t ino = FS_ROOT_INO; ino < FS_MAX_INODES; ino++) {
+        struct inode *in = &fs->inodes[ino];
+        if (in->mode == 0) {
+            struct timespec t = now();
+            *in = (struct inode){
+                .mode = mode,
+                .nlink = S_ISDIR(mode) ? 2 : 1,
+                .uid = getuid(),
+                .gid = getgid(),
+                .atime = t,
+                .mtime = t,
+                .ctime = t,
+            };
+            return ino;
+        }
+    }
+    return -ENOSPC;
+}
+
+
+void fs_init(struct fs * fs) {
+    memset(fs, 0, sizeof(*fs));
+    alloc_inode(fs, S_IFDIR | 0755);    // the root directory: inode 1
+}
+
+
+// Grow or shrink an inode's data to exactly 'size' bytes. New bytes are 0
+static int resize(
+    struct inode *in, 
+    uint32_t size
+) {
+    if (size > FS_MAX_FILE_SIZE)
+        return -EFBIG;
+    if (size == 0) {
+        free(in->data);
+        in->data = NULL;
+        in->size = 0;
+        return 0;
+    }
+    char *data = realloc(in->data, size);
+    if (data == NULL)
+        return -ENOSPC;
+    if (size > in->size)
+        memset(data + in->size, 0, size - in->size);
+    in->data = data;
+    in->size = size;
+    return 0;
+}
+
+
+int fs_read(
+    struct fs *fs, 
+    uint32_t ino, 
+    void *buf, 
+    size_t size, 
+    off_t offset
+) {
+    struct inode *in = &fs->inodes[ino];
+    if ((uint64_t)offset >= in->size)
+        return 0;
+    if (offset + size > in->size)
+        size = in->size - offset;
+    memcpy(buf, in->data + offset, size);
+    return size;
+}
+
+
+int fs_write(
+    struct fs *fs, 
+    uint32_t ino, 
+    const void *buf, 
+    size_t size, 
+    off_t offset
+) {
+    struct inode *in = &fs->inodes[ino];
+    if (offset + size > in->size) {
+        int ret = resize(in, offset + size);
+        if (ret < 0)
+            return ret;
+    }
+    memcpy(in->data + offset, buf, size);
+    in->mtime = in->ctime = now();
+    return size;
+}
+
+
+// The inode number that `name` has in directory `dir`, or -ENOENT
+static int dir_find(
+    struct fs *fs, 
+    uint32_t dir, 
+    const char *name
+) {
+    struct fs_dirent de;
+    for (off_t off = 0; fs_read(fs, dir, &de, sizeof(de), off) > 0;
+         off += sizeof(de)) {
+        if (de.ino != 0 && strcmp(de.name, name) == 0)
+            return de.ino;
+    }
+    return -ENOENT;
+}
+
+
+// Add the entry `name` -> `ino` at the end of directory `dir`
+static int dir_add(
+    struct fs *fs, 
+    uint32_t dir, 
+    const char *name, 
+    uint32_t ino
+) {
+    struct fs_dirent de;
+    memset(&de, 0, sizeof(de));
+    de.ino = ino;
+    strcpy(de.name, name);
+    int ret = fs_write(fs, dir, &de, sizeof(de), fs->inodes[dir].size);
+    return ret < 0 ? ret : 0;
+}
+
+
+// Walk a path like "/docs/notes.txt" from the root, one name at a time
+int fs_lookup(
+    struct fs *fs, 
+    const char *path
+) {
+    int ino = FS_ROOT_INO;
+    char name[FS_NAME_MAX + 1];
+
+    for (;;) {
+        while (*path == '/')
+            path++;
+        if (*path == '\0')
+            return ino;
+
+        size_t len = strcspn(path, "/");
+        if (len > FS_NAME_MAX)
+            return -ENAMETOOLONG;
+        if (!S_ISDIR(fs->inodes[ino].mode))
+            return -ENOTDIR;
+        memcpy(name, path, len);
+        name[len] = '\0';
+
+        ino = dir_find(fs, ino, name);
+        if (ino < 0)
+            return ino;
+        path += len;
+    }
+}
+
+
+// Split "/a/b/c" into the directory "/a/b" (returned as an inode number) and the last name "c" (copied into `name`)
+static int lookup_parent(
+    struct fs *fs, 
+    const char *path,
+    char name[FS_NAME_MAX + 1]
+) {
+    const char *slash = strrchr(path, '/');
+    size_t len = strlen(slash + 1);
+    if (len > FS_NAME_MAX)
+        return -ENAMETOOLONG;
+    memcpy(name, slash + 1, len + 1);
+
+    char parent[PATH_MAX];
+    size_t plen = slash - path;
+    memcpy(parent, path, plen);
+    parent[plen] = '\0';
+
+    int dir = fs_lookup(fs, parent);
+    if (dir < 0)
+        return dir;
+    if (!S_ISDIR(fs->inodes[dir].mode))
+        return -ENOTDIR;
+    return dir;
+}
+
+
+// Create a new file or directory (depending on `mode`) at `path`
+int fs_create(
+    struct fs *fs, 
+    const char *path, 
+    uint32_t mode
+) {
+    char name[FS_NAME_MAX + 1];
+    int dir = lookup_parent(fs, path, name);
+    if (dir < 0)
+        return dir;
+    if (dir_find(fs, dir, name) >= 0)
+        return -EEXIST;
+
+    int ino = alloc_inode(fs, mode);
+    if (ino < 0)
+        return ino;
+    int ret = dir_add(fs, dir, name, ino);
+    if (ret < 0) {
+        fs->inodes[ino].mode = 0; /* give the inode back */
+        return ret;
+    }
+    if (S_ISDIR(mode))
+        fs->inodes[dir].nlink++; /* the new directory's ".." */
+    return ino;
+}
+
+
+void fs_stat(
+    struct fs *fs, 
+    uint32_t ino, 
+    struct stat *st
+) {
+    const struct inode *in = &fs->inodes[ino];
+    memset(st, 0, sizeof(*st));
+    st->st_ino = ino;
+    st->st_mode = in->mode;
+    st->st_nlink = in->nlink;
+    st->st_uid = in->uid;
+    st->st_gid = in->gid;
+    st->st_size = in->size;
+    st->st_blocks = (in->size + 511) / 512;
+    st->st_atim = in->atime;
+    st->st_mtim = in->mtime;
+    st->st_ctim = in->ctime;
+}
