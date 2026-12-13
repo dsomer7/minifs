@@ -49,16 +49,23 @@ static int minifs_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
     return 0;
 }
 
-static int minifs_open(const char *path, struct fuse_file_info *fi)
-{
+
+static int minifs_open(
+    const char *path, 
+    struct fuse_file_info *fi
+) {
     int ino = fs_lookup(&fs, path);
     if (ino < 0)
         return ino;
-    if ((fi->flags & O_ACCMODE) != O_RDONLY)
-        return -EROFS; /* read-only, for now */
+    if (fi->flags & O_TRUNC) {
+        int ret = fs_truncate(&fs, ino, 0);
+        if (ret < 0)
+            return ret;
+    }
     fi->fh = ino;
     return 0;
 }
+
 
 static int minifs_read(const char *path, char *buf, size_t size, off_t offset,
                        struct fuse_file_info *fi)
@@ -67,30 +74,79 @@ static int minifs_read(const char *path, char *buf, size_t size, off_t offset,
     return fs_read(&fs, fi->fh, buf, size, offset);
 }
 
-static const struct fuse_operations minifs_ops = {
-    .init    = minifs_init,
-    .getattr = minifs_getattr,
-    .readdir = minifs_readdir,
-    .open    = minifs_open,
-    .read    = minifs_read,
-};
 
-static void add_file(const char *path, const char *text)
-{
-    int ino = fs_create(&fs, path, S_IFREG | 0644);
-    if (ino < 0) {
-        fprintf(stderr, "%s: %s\n", path, strerror(-ino));
-        return;
-    }
-    fs_write(&fs, ino, text, strlen(text), 0);
+static int minifs_create(
+    const char *path, 
+    mode_t mode, 
+    struct fuse_file_info *fi
+) {
+    int ino = fs_create(&fs, path, S_IFREG | (mode & 0777));
+    if (ino < 0)
+        return ino;
+    fi->fh = ino;
+    return 0;
 }
 
-int main(int argc, char *argv[])
-{
+
+static int minifs_write(
+    const char * path, 
+    const char *buf, 
+    size_t size, 
+    off_t offset, 
+    struct fuse_file_info *fi
+) {
+    (void)path;
+    return fs_write(&fs, fi->fh, buf, size, offset);
+}
+
+
+static int minifs_truncate(
+    const char *path, 
+    off_t size, 
+    struct fuse_file_info *fi
+) {
+    (void)fi;
+    int ino = fs_lookup(&fs, path);
+    if (ino < 0)
+        return ino;
+    return fs_truncate(&fs, ino, size);
+}
+
+
+static int minifs_utimens(
+    const char *path, 
+    const struct timespec tv[2], 
+    struct fuse_file_info *fi
+) {
+    (void)fi;
+    int ino = fs_lookup(&fs, path);
+    if (ino < 0)
+        return ino;
+    fs_set_times(&fs, ino, tv);
+    return 0;
+}
+
+
+static const struct fuse_operations minifs_ops = {
+    .init     = minifs_init,
+    .getattr  = minifs_getattr,
+    .readdir  = minifs_readdir,
+    .open     = minifs_open,
+    .read     = minifs_read,
+    .create   = minifs_create,
+    .write    = minifs_write,
+    .truncate = minifs_truncate,
+    .utimens  = minifs_utimens,
+};
+
+
+int main(int argc, char *argv[]) {
+    struct fuse_args args = FUSE_ARGS_INIT(argc, argv);
+    fuse_opt_parse(&args, NULL, NULL, NULL);   // copy argv, so we can add to it
+    fuse_opt_add_arg(&args, "-s");
+
     fs_init(&fs);
-    fs_create(&fs, "/docs", S_IFDIR | 0755);
-    add_file("/hello", "Hello from minifs!\n");
-    add_file("/docs/notes.txt", "Inodes hold the data.\n"
-                                "Directories hold the names.\n");
-    return fuse_main(argc, argv, &minifs_ops, NULL);
+    int ret = fuse_main(args.argc, args.argv, &minifs_ops, NULL);
+    fuse_opt_free_args(&args);
+    return ret;
 }

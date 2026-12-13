@@ -37,6 +37,8 @@ int fs_lookup(struct fs *fs, const char *path);
 void fs_stat(struct fs * fs, uint32_t ino, struct stat *st);
 int fs_read(struct fs * fs, uint32_t ino, void *buf, size_t size, off_t offset);
 int fs_write(struct fs *fs, uint32_t ino, const void *buf, size_t size, off_t offset);
+int fs_truncate(struct fs *fs, uint32_t ino, uint64_t size);
+void fs_set_times(struct fs *fs, uint32_t ino, const struct timespec tv[2]);
 int fs_create(struct fs *fs, const char *path, uint32_t mode);
 
 #endif

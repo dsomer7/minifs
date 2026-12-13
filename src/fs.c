@@ -105,6 +105,40 @@ int fs_write(
 }
 
 
+int fs_truncate(
+    struct fs *fs, 
+    uint32_t ino, 
+    uint64_t size
+) {
+    struct inode *in = &fs->inodes[ino];
+    int ret = resize(in, size);
+    if (ret < 0)
+        return ret;
+    in->mtime = in->ctime = now();
+    return 0;
+}
+
+// Set the access and modification times. Like utimensat(2): tv == NULL
+// means "now" for both, and each one can be UTIME_NOW or UTIME_OMIT
+void fs_set_times(
+    struct fs *fs, 
+    uint32_t ino, 
+    const struct timespec tv[2]
+) {
+    struct inode *in = &fs->inodes[ino];
+    struct timespec t = now();
+    struct timespec *times[2] = {&in->atime, &in->mtime};
+
+    for (int i = 0; i < 2; i++) {
+        if (tv == NULL || tv[i].tv_nsec == UTIME_NOW)
+            *times[i] = t;
+        else if (tv[i].tv_nsec != UTIME_OMIT)
+            *times[i] = tv[i];
+    }
+    in->ctime = t;
+}
+
+
 // The inode number that `name` has in directory `dir`, or -ENOENT
 static int dir_find(
     struct fs *fs, 
