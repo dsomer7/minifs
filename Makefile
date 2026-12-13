@@ -14,7 +14,10 @@ build/%.o: src/%.c | build
 build:
 	mkdir -p build
 
+test: build/minifs
+	./tests/run.sh
+
 clean:
 	rm -rf build
 
-.PHONY: clean
+.PHONY: test clean

@@ -12,7 +12,7 @@ static struct fs fs;
 static void *minifs_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
 {
     (void)conn;
-    cfg->use_ino = 1; /* report our inode numbers, not libfuse's own */
+    cfg->use_ino = 1; // report our inode numbers, not libfuse's own
     return NULL;
 }
 
@@ -143,6 +143,19 @@ static int minifs_rmdir(const char *path) {
 }
 
 
+static int minifs_statfs(const char *path, struct statvfs *sv) {
+    (void)path;
+    fs_statfs(&fs, sv);
+    return 0;
+}
+
+
+static void minifs_destroy(void *private_data) {
+    (void)private_data;
+    fs_destroy(&fs);
+}
+
+
 static const struct fuse_operations minifs_ops = {
     .init     = minifs_init,
     .getattr  = minifs_getattr,
@@ -156,6 +169,8 @@ static const struct fuse_operations minifs_ops = {
     .mkdir    = minifs_mkdir,
     .unlink   = minifs_unlink,
     .rmdir    = minifs_rmdir,
+    .statfs   = minifs_statfs,
+    .destroy  = minifs_destroy,
 };
 
 

@@ -39,8 +39,12 @@ static int alloc_inode(
 }
 
 
-static void free_inode(struct fs *fs, uint32_t ino) {
+static void free_inode(
+    struct fs *fs, 
+    uint32_t ino
+) {
     struct inode *in = &fs->inodes[ino];
+    fs->bytes_used -= in->size;
     free(in->data);
     memset(in, 0, sizeof(*in)); // mode 0: free again
 }
@@ -52,25 +56,61 @@ void fs_init(struct fs * fs) {
 }
 
 
+void fs_destroy(struct fs *fs) {
+    for (uint32_t ino = FS_ROOT_INO; ino < FS_MAX_INODES; ino++) {
+        if (fs->inodes[ino].mode != 0)
+            free_inode(fs, ino);
+    }
+}
+
+
+// Numbers for df: sizes in blocks of FS_BLOCK_SIZE, and inode counts
+void fs_statfs(
+    struct fs *fs, 
+    struct statvfs *sv
+) {
+    uint32_t free_inodes = 0;
+    for (uint32_t ino = FS_ROOT_INO; ino < FS_MAX_INODES; ino++) {
+        if (fs->inodes[ino].mode == 0)
+            free_inodes++;
+    }
+
+    memset(sv, 0, sizeof(*sv));
+    sv->f_bsize = FS_BLOCK_SIZE;
+    sv->f_frsize = FS_BLOCK_SIZE;
+    sv->f_blocks = FS_CAPACITY / FS_BLOCK_SIZE;
+    sv->f_bfree = (FS_CAPACITY - fs->bytes_used) / FS_BLOCK_SIZE;
+    sv->f_bavail = sv->f_bfree;
+    sv->f_files = FS_MAX_INODES - FS_ROOT_INO;
+    sv->f_ffree = free_inodes;
+    sv->f_favail = free_inodes;
+    sv->f_namemax = FS_NAME_MAX;
+}
+
+
 // Grow or shrink an inode's data to exactly 'size' bytes. New bytes are 0
 static int resize(
+    struct fs *fs, 
     struct inode *in, 
-    uint32_t size
+    uint64_t size
 ) {
     if (size > FS_MAX_FILE_SIZE)
         return -EFBIG;
+    if (size > in->size && fs->bytes_used + (size - in->size) > FS_CAPACITY)
+        return -ENOSPC;
+
     if (size == 0) {
         free(in->data);
         in->data = NULL;
-        in->size = 0;
-        return 0;
+    } else {
+        char *data = realloc(in->data, size);
+        if (data == NULL)
+            return -ENOSPC;
+        if (size > in->size)
+            memset(data + in->size, 0, size - in->size);
+        in->data = data;
     }
-    char *data = realloc(in->data, size);
-    if (data == NULL)
-        return -ENOSPC;
-    if (size > in->size)
-        memset(data + in->size, 0, size - in->size);
-    in->data = data;
+    fs->bytes_used = fs->bytes_used - in->size + size;
     in->size = size;
     return 0;
 }
@@ -102,7 +142,7 @@ int fs_write(
 ) {
     struct inode *in = &fs->inodes[ino];
     if (offset + size > in->size) {
-        int ret = resize(in, offset + size);
+        int ret = resize(fs, in, offset + size);
         if (ret < 0)
             return ret;
     }
@@ -118,7 +158,7 @@ int fs_truncate(
     uint64_t size
 ) {
     struct inode *in = &fs->inodes[ino];
-    int ret = resize(in, size);
+    int ret = resize(fs, in, size);
     if (ret < 0)
         return ret;
     in->mtime = in->ctime = now();
@@ -146,7 +186,7 @@ void fs_set_times(
 }
 
 
-// The inode number that `name` has in directory `dir`, or -ENOENT
+// The inode number that 'name' has in directory 'dir', or -ENOENT
 static int dir_find(
     struct fs *fs, 
     uint32_t dir, 
@@ -246,7 +286,7 @@ int fs_lookup(
 }
 
 
-// Split "/a/b/c" into the directory "/a/b" (returned as an inode number) and the last name "c" (copied into `name`)
+// Split "/a/b/c" into the directory "/a/b" (returned as an inode number) and the last name "c" (copied into 'name')
 static int lookup_parent(
     struct fs *fs, 
     const char *path,
@@ -272,7 +312,7 @@ static int lookup_parent(
 }
 
 
-// Create a new file or directory (depending on `mode`) at `path`
+// Create a new file or directory (depending on 'mode') at 'path'
 int fs_create(
     struct fs *fs, 
     const char *path, 
@@ -290,11 +330,11 @@ int fs_create(
         return ino;
     int ret = dir_add(fs, dir, name, ino);
     if (ret < 0) {
-        fs->inodes[ino].mode = 0; /* give the inode back */
+        fs->inodes[ino].mode = 0; // give the inode back
         return ret;
     }
     if (S_ISDIR(mode))
-        fs->inodes[dir].nlink++; /* the new directory's ".." */
+        fs->inodes[dir].nlink++; // the new directory's ".."
     return ino;
 }
 

@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Mount minifs, use it like any other filesystem, check the results, unmount.
+set -u
+
+MNT=$(mktemp -d)
+LOG=$(mktemp)
+./build/minifs -f "$MNT" 2> "$LOG" &
+PID=$!
+
+cleanup() {
+    cd /
+    fusermount3 -u "$MNT" 2> /dev/null
+    wait "$PID"
+    rmdir "$MNT"
+    rm -f "$LOG"
+}
+trap cleanup EXIT
+
+for _ in $(seq 50); do
+    mountpoint -q "$MNT" && break
+    sleep 0.1
+done
+if ! mountpoint -q "$MNT"; then
+    echo "minifs did not mount:"
+    cat "$LOG"
+    exit 1
+fi
+
+passed=0
+failed=0
+
+# expect WHAT ACTUAL EXPECTED
+expect() {
+    if [ "$2" = "$3" ]; then
+        passed=$((passed + 1))
+    else
+        echo "FAIL: $1: got '$2', expected '$3'"
+        failed=$((failed + 1))
+    fi
+}
+
+# expect_error WHAT MESSAGE COMMAND...: COMMAND must fail, saying MESSAGE.
+expect_error() {
+    local what=$1 message=$2
+    shift 2
+    local out
+    if out=$("$@" 2>&1); then
+        echo "FAIL: $what: succeeded"
+        failed=$((failed + 1))
+    elif [[ $out == *"$message"* ]]; then
+        passed=$((passed + 1))
+    else
+        echo "FAIL: $what: $out"
+        failed=$((failed + 1))
+    fi
+}
+
+cd "$MNT"
+
+# --- an empty filesystem
+expect "empty root" "$(ls -A)" ""
+expect "free inodes" "$(stat -f -c %d .)" "1022"
+
+# --- files
+echo "hello" > a.txt
+expect "write and read" "$(cat a.txt)" "hello"
+expect "size" "$(stat -c %s a.txt)" "6"
+echo "bye" > a.txt
+expect "overwrite truncates" "$(cat a.txt)" "bye"
+echo "more" >> a.txt
+expect "append" "$(cat a.txt)" "$(printf 'bye\nmore')"
+truncate -s 2 a.txt
+expect "truncate" "$(cat a.txt)" "by"
+truncate -s 4 a.txt
+expect "grow with zeros" "$(od -An -c a.txt | tr -s ' ')" " b y \0 \0"
+seq 100000 > big.txt
+expect "big file" "$(md5sum < big.txt)" "$(seq 100000 | md5sum)"
+touch -d "2020-01-01 00:00:00 UTC" a.txt
+expect "set mtime" "$(stat -c %Y a.txt)" "1577836800"
+
+# --- directories
+mkdir -p d1/d2
+echo "deep" > d1/d2/x.txt
+expect "nested file" "$(cat d1/d2/x.txt)" "deep"
+expect "links of a directory" "$(stat -c %h d1)" "3"
+expect_error "rmdir non-empty" "Directory not empty" rmdir d1/d2
+expect_error "rm a directory" "Is a directory" rm d1
+rm -r d1
+expect "rm -r" "$(ls)" "$(printf 'a.txt\nbig.txt')"
+expect "links of root" "$(stat -c %h .)" "2"
+
+# --- errors
+expect_error "missing file" "No such file" cat nope
+expect_error "file as a directory" "Not a directory" cat a.txt/x
+expect_error "name too long" "File name too long" touch "$(printf '%060d' 0)"
+expect_error "file too large" "File too large" truncate -s 100M a.txt
+expect_error "create twice" "File exists" mkdir a.txt
+
+# --- deleting frees inodes and space
+rm a.txt big.txt
+expect "inodes freed" "$(stat -f -c %d .)" "1022"
+# The root keeps its three empty slots (192 bytes): still one block.
+expect "space freed" "$(stat -f -c %f .)" "65535"
+
+echo "$passed passed, $failed failed"
+[ "$failed" -eq 0 ]
