@@ -39,6 +39,13 @@ static int alloc_inode(
 }
 
 
+static void free_inode(struct fs *fs, uint32_t ino) {
+    struct inode *in = &fs->inodes[ino];
+    free(in->data);
+    memset(in, 0, sizeof(*in)); // mode 0: free again
+}
+
+
 void fs_init(struct fs * fs) {
     memset(fs, 0, sizeof(*fs));
     alloc_inode(fs, S_IFDIR | 0755);    // the root directory: inode 1
@@ -155,7 +162,8 @@ static int dir_find(
 }
 
 
-// Add the entry `name` -> `ino` at the end of directory `dir`
+// Add the entry 'name' -> 'ino' to directory 'dir': in the first unused
+// slot, or at the end if there is none
 static int dir_add(
     struct fs *fs, 
     uint32_t dir, 
@@ -163,11 +171,48 @@ static int dir_add(
     uint32_t ino
 ) {
     struct fs_dirent de;
+    off_t off = 0;
+    while (fs_read(fs, dir, &de, sizeof(de), off) > 0 && de.ino != 0)
+        off += sizeof(de);
+
     memset(&de, 0, sizeof(de));
     de.ino = ino;
     strcpy(de.name, name);
-    int ret = fs_write(fs, dir, &de, sizeof(de), fs->inodes[dir].size);
+    int ret = fs_write(fs, dir, &de, sizeof(de), off);
     return ret < 0 ? ret : 0;
+}
+
+
+// Remove the entry 'name' from directory 'dir', leaving an unused slot
+static int dir_remove(
+    struct fs *fs, 
+    uint32_t dir, 
+    const char *name
+) {
+    struct fs_dirent de;
+    for (off_t off = 0; fs_read(fs, dir, &de, sizeof(de), off) > 0;
+         off += sizeof(de)) {
+        if (de.ino != 0 && strcmp(de.name, name) == 0) {
+            memset(&de, 0, sizeof(de));
+            int ret = fs_write(fs, dir, &de, sizeof(de), off);
+            return ret < 0 ? ret : 0;
+        }
+    }
+    return -ENOENT;
+}
+
+
+static int dir_is_empty(
+    struct fs *fs, 
+    uint32_t dir
+) {
+    struct fs_dirent de;
+    for (off_t off = 0; fs_read(fs, dir, &de, sizeof(de), off) > 0;
+         off += sizeof(de)) {
+        if (de.ino != 0)
+            return 0;
+    }
+    return 1;
 }
 
 
@@ -251,6 +296,51 @@ int fs_create(
     if (S_ISDIR(mode))
         fs->inodes[dir].nlink++; /* the new directory's ".." */
     return ino;
+}
+
+
+int fs_unlink(struct fs *fs, const char *path) {
+    char name[FS_NAME_MAX + 1];
+    int dir = lookup_parent(fs, path, name);
+    if (dir < 0)
+        return dir;
+    int ino = dir_find(fs, dir, name);
+    if (ino < 0)
+        return ino;
+    struct inode *in = &fs->inodes[ino];
+    if (S_ISDIR(in->mode))
+        return -EISDIR;
+
+    int ret = dir_remove(fs, dir, name);
+    if (ret < 0)
+        return ret;
+    in->nlink--;
+    in->ctime = now();
+    if (in->nlink == 0)
+        free_inode(fs, ino);
+    return 0;
+}
+
+
+int fs_rmdir(struct fs *fs, const char *path) {
+    char name[FS_NAME_MAX + 1];
+    int dir = lookup_parent(fs, path, name);
+    if (dir < 0)
+        return dir;
+    int ino = dir_find(fs, dir, name);
+    if (ino < 0)
+        return ino;
+    if (!S_ISDIR(fs->inodes[ino].mode))
+        return -ENOTDIR;
+    if (!dir_is_empty(fs, ino))
+        return -ENOTEMPTY;
+
+    int ret = dir_remove(fs, dir, name);
+    if (ret < 0)
+        return ret;
+    fs->inodes[dir].nlink--; // its ".." is gone
+    free_inode(fs, ino);
+    return 0;
 }
 
 

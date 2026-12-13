@@ -127,6 +127,22 @@ static int minifs_utimens(
 }
 
 
+static int minifs_mkdir(const char *path, mode_t mode) {
+    int ino = fs_create(&fs, path, S_IFDIR | (mode & 0777));
+    return ino < 0 ? ino : 0;
+}
+
+
+static int minifs_unlink(const char *path) {
+    return fs_unlink(&fs, path);
+}
+
+
+static int minifs_rmdir(const char *path) {
+    return fs_rmdir(&fs, path);
+}
+
+
 static const struct fuse_operations minifs_ops = {
     .init     = minifs_init,
     .getattr  = minifs_getattr,
@@ -137,6 +153,9 @@ static const struct fuse_operations minifs_ops = {
     .write    = minifs_write,
     .truncate = minifs_truncate,
     .utimens  = minifs_utimens,
+    .mkdir    = minifs_mkdir,
+    .unlink   = minifs_unlink,
+    .rmdir    = minifs_rmdir,
 };
 
 
