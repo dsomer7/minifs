@@ -7,7 +7,9 @@
 
 #include "fs.h"
 
+static struct disk disk;
 static struct fs fs;
+static const char *image; // the disk image's path, from the command line
 
 static void *minifs_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
 {
@@ -174,13 +176,37 @@ static const struct fuse_operations minifs_ops = {
 };
 
 
+// Called by fuse_opt_parse for every argument. The first one that isn't an option
+// is the disk image: keep it, and pass everything else to libfuse
+static int take_image(void *data, const char *arg, int key, struct fuse_args *outargs) {
+    (void)data;
+    (void)outargs;
+    if (key == FUSE_OPT_KEY_NONOPT && image == NULL) {
+        image = arg;
+        return 0;   // used it: libfuse won't see it
+    }
+    return 1;
+}
+
+
 int main(int argc, char *argv[]) {
     struct fuse_args args = FUSE_ARGS_INIT(argc, argv);
-    fuse_opt_parse(&args, NULL, NULL, NULL);   // copy argv, so we can add to it
-    fuse_opt_add_arg(&args, "-s");
+    fuse_opt_parse(&args, NULL, NULL, take_image);
+    fuse_opt_add_arg(&args, "-s");  // one thread
+    if (image == NULL) {
+        fprintf(stderr, "usage: %s IMAGE MOUNTPOINT [options]\n", argv[0]);
+        return 1;
+    }
 
-    fs_init(&fs);
-    int ret = fuse_main(args.argc, args.argv, &minifs_ops, NULL);
+    int ret = disk_open(&disk, image);
+    if (ret == 0)
+        ret = fs_init(&fs, &disk);
+    if (ret < 0) {
+        fprintf(stderr, "%s: %s\n", image, strerror(-ret));
+        return 1;
+    }
+    ret = fuse_main(args.argc, args.argv, &minifs_ops, NULL);
     fuse_opt_free_args(&args);
+    disk_close(&disk);
     return ret;
 }

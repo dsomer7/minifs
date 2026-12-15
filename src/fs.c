@@ -39,28 +39,58 @@ static int alloc_inode(
 }
 
 
-static void free_inode(
-    struct fs *fs, 
-    uint32_t ino
-) {
+static int resize(struct fs *fs, struct inode *in, uint64_t size);
+
+
+static void free_inode(struct fs *fs, uint32_t ino)
+{
     struct inode *in = &fs->inodes[ino];
-    fs->bytes_used -= in->size;
-    free(in->data);
-    memset(in, 0, sizeof(*in)); // mode 0: free again
+    resize(fs, in, 0);          /* give its blocks back; can't fail */
+    memset(in, 0, sizeof(*in)); /* mode 0: free again */
 }
 
 
-void fs_init(struct fs * fs) {
+// Find a free block, fill it with zeros, and return its number
+static int alloc_block(struct fs *fs) {
+    static const char zeros[FS_BLOCK_SIZE];
+    for (uint32_t b = 1; b < fs->disk->nblocks; b++) {
+        if (!fs->block_used[b]) {
+            int ret = disk_write(fs->disk, b, zeros);
+            if (ret < 0)
+                return ret;
+            fs->block_used[b] = 1;
+            fs->free_blocks--;
+            return b;
+        }
+    }
+    return -ENOSPC;
+}
+
+
+static void free_block(struct fs *fs, uint32_t b) {
+    fs->block_used[b] = 0;
+    fs->free_blocks++;
+}
+
+
+int fs_init(struct fs *fs, struct disk *disk) {
+    if (disk->nblocks < 2)
+        return -EINVAL;
     memset(fs, 0, sizeof(*fs));
+    fs->disk = disk;
+    fs->block_used = calloc(disk->nblocks, 1);
+    if (fs->block_used == NULL)
+        return -ENOMEM;
+    fs->block_used[0] = 1;  // never handed out: block 0 means "no block"
+    fs->free_blocks = disk->nblocks - 1;
     alloc_inode(fs, S_IFDIR | 0755);    // the root directory: inode 1
+    return 0;
 }
 
 
 void fs_destroy(struct fs *fs) {
-    for (uint32_t ino = FS_ROOT_INO; ino < FS_MAX_INODES; ino++) {
-        if (fs->inodes[ino].mode != 0)
-            free_inode(fs, ino);
-    }
+    free(fs->block_used);
+    fs->block_used = NULL;
 }
 
 
@@ -78,8 +108,8 @@ void fs_statfs(
     memset(sv, 0, sizeof(*sv));
     sv->f_bsize = FS_BLOCK_SIZE;
     sv->f_frsize = FS_BLOCK_SIZE;
-    sv->f_blocks = FS_CAPACITY / FS_BLOCK_SIZE;
-    sv->f_bfree = (FS_CAPACITY - fs->bytes_used) / FS_BLOCK_SIZE;
+    sv->f_blocks = fs->disk->nblocks;
+    sv->f_bfree = fs->free_blocks;
     sv->f_bavail = sv->f_bfree;
     sv->f_files = FS_MAX_INODES - FS_ROOT_INO;
     sv->f_ffree = free_inodes;
@@ -96,57 +126,98 @@ static int resize(
 ) {
     if (size > FS_MAX_FILE_SIZE)
         return -EFBIG;
-    if (size > in->size && fs->bytes_used + (size - in->size) > FS_CAPACITY)
-        return -ENOSPC;
+    uint32_t old_count = (in->size + FS_BLOCK_SIZE - 1) / FS_BLOCK_SIZE;
+    uint32_t new_count = (size + FS_BLOCK_SIZE - 1) / FS_BLOCK_SIZE;
 
-    if (size == 0) {
-        free(in->data);
-        in->data = NULL;
-    } else {
-        char *data = realloc(in->data, size);
-        if (data == NULL)
-            return -ENOSPC;
-        if (size > in->size)
-            memset(data + in->size, 0, size - in->size);
-        in->data = data;
+    // Shrinking into the middle of a block: zero the rest of that block,
+    // so that growing the file again later shows zeros, not old data
+    if (size < in->size && size % FS_BLOCK_SIZE != 0) {
+        char block[FS_BLOCK_SIZE];
+        uint32_t b = in->direct[size / FS_BLOCK_SIZE];
+        int ret = disk_read(fs->disk, b, block);
+        if (ret < 0)
+            return ret;
+        memset(block + size % FS_BLOCK_SIZE, 0, FS_BLOCK_SIZE - size % FS_BLOCK_SIZE);
+        ret = disk_write(fs->disk, b, block);
+        if (ret < 0)
+            return ret;
     }
-    fs->bytes_used = fs->bytes_used - in->size + size;
+
+    // Growing: a new, zeroed block for every new block of the file
+    for (uint32_t i = old_count; i < new_count; i++) {
+        int b = alloc_block(fs);
+        if (b < 0) {
+            while (i-- > old_count) {   // undo: give back what we took
+                free_block(fs, in->direct[i]);
+                in->direct[i] = 0;
+            }
+            return b;
+        }
+        in->direct[i] = b;
+    }
+    // Shrinking: give back the blocks past the new end
+    for (uint32_t i = new_count; i < old_count; i++) {
+        free_block(fs, in->direct[i]);
+        in->direct[i] = 0;
+    }
     in->size = size;
     return 0;
 }
 
 
-int fs_read(
-    struct fs *fs, 
-    uint32_t ino, 
-    void *buf, 
-    size_t size, 
-    off_t offset
-) {
+int fs_read(struct fs *fs, uint32_t ino, void *buf, size_t size, off_t offset) {
     struct inode *in = &fs->inodes[ino];
     if ((uint64_t)offset >= in->size)
         return 0;
     if (offset + size > in->size)
         size = in->size - offset;
-    memcpy(buf, in->data + offset, size);
+
+    char block[FS_BLOCK_SIZE];
+    size_t done = 0;
+    while (done < size) {
+        uint64_t pos = offset + done;
+        size_t start = pos % FS_BLOCK_SIZE;
+        size_t n = FS_BLOCK_SIZE - start;
+        if (n > size - done)
+            n = size - done;
+        int ret = disk_read(fs->disk, in->direct[pos / FS_BLOCK_SIZE], block);
+        if (ret < 0)
+            return ret;
+        memcpy((char *)buf + done, block + start, n);
+        done += n;
+    }
     return size;
 }
 
 
-int fs_write(
-    struct fs *fs, 
-    uint32_t ino, 
-    const void *buf, 
-    size_t size, 
-    off_t offset
-) {
+int fs_write(struct fs *fs, uint32_t ino, const void *buf, size_t size, off_t offset) {
     struct inode *in = &fs->inodes[ino];
     if (offset + size > in->size) {
         int ret = resize(fs, in, offset + size);
         if (ret < 0)
             return ret;
     }
-    memcpy(in->data + offset, buf, size);
+
+    char block[FS_BLOCK_SIZE];
+    size_t done = 0;
+    while (done < size) {
+        uint64_t pos = offset + done;
+        uint32_t b = in->direct[pos / FS_BLOCK_SIZE];
+        size_t start = pos % FS_BLOCK_SIZE;
+        size_t n = FS_BLOCK_SIZE - start;
+        if (n > size - done)
+            n = size - done;
+        if (n < FS_BLOCK_SIZE) {    // part of a block: read it first
+            int ret = disk_read(fs->disk, b, block);
+            if (ret < 0)
+                return ret;
+        }
+        memcpy(block + start, (const char *)buf + done, n);
+        int ret = disk_write(fs->disk, b, block);
+        if (ret < 0)
+            return ret;
+        done += n;
+    }
     in->mtime = in->ctime = now();
     return size;
 }
@@ -397,7 +468,7 @@ void fs_stat(
     st->st_uid = in->uid;
     st->st_gid = in->gid;
     st->st_size = in->size;
-    st->st_blocks = (in->size + 511) / 512;
+    st->st_blocks = (in->size + FS_BLOCK_SIZE - 1) / FS_BLOCK_SIZE * (FS_BLOCK_SIZE / 512);
     st->st_atim = in->atime;
     st->st_mtim = in->mtime;
     st->st_ctim = in->ctime;

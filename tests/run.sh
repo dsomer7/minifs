@@ -3,8 +3,10 @@
 set -u
 
 MNT=$(mktemp -d)
+IMG=$(mktemp)
 LOG=$(mktemp)
-./build/minifs -f "$MNT" 2> "$LOG" &
+truncate -s 64M "$IMG"
+./build/minifs "$IMG" -f "$MNT" 2> "$LOG" &
 PID=$!
 
 cleanup() {
@@ -12,7 +14,7 @@ cleanup() {
     fusermount3 -u "$MNT" 2> /dev/null
     wait "$PID"
     rmdir "$MNT"
-    rm -f "$LOG"
+    rm -f "$IMG" "$LOG"
 }
 trap cleanup EXIT
 
@@ -73,8 +75,9 @@ truncate -s 2 a.txt
 expect "truncate" "$(cat a.txt)" "by"
 truncate -s 4 a.txt
 expect "grow with zeros" "$(od -An -c a.txt | tr -s ' ')" " b y \0 \0"
-seq 100000 > big.txt
-expect "big file" "$(md5sum < big.txt)" "$(seq 100000 | md5sum)"
+expect "a small file uses a block" "$(stat -c  %b a.txt)" "8"
+seq 10000 > big.txt
+expect "big file" "$(md5sum < big.txt)" "$(seq 10000 | md5sum)"
 touch -d "2020-01-01 00:00:00 UTC" a.txt
 expect "set mtime" "$(stat -c %Y a.txt)" "1577836800"
 
@@ -94,13 +97,15 @@ expect_error "missing file" "No such file" cat nope
 expect_error "file as a directory" "Not a directory" cat a.txt/x
 expect_error "name too long" "File name too long" touch "$(printf '%060d' 0)"
 expect_error "file too large" "File too large" truncate -s 100M a.txt
+expect_error "more than 12 blocks" "File too large" \
+    dd if=/dev/zero of=c.txt bs=49153 count=1 status=none
 expect_error "create twice" "File exists" mkdir a.txt
 
 # --- deleting frees inodes and space
-rm a.txt big.txt
+rm a.txt big.txt c.txt
 expect "inodes freed" "$(stat -f -c %d .)" "1022"
-# The root keeps its three empty slots (192 bytes): still one block.
-expect "space freed" "$(stat -f -c %f .)" "65535"
+# Block 0 is never used, and the root keeps its block of empty slots
+expect "space freed" "$(stat -f -c %f .)" "16382"
 
 echo "$passed passed, $failed failed"
 [ "$failed" -eq 0 ]

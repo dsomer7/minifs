@@ -7,21 +7,22 @@
 #include <sys/types.h>
 #include <time.h>
 
+#include "disk.h"
+
 #define FS_MAX_INODES    1024
 #define FS_ROOT_INO      1
 #define FS_NAME_MAX      59
-#define FS_MAX_FILE_SIZE (64 * 1024 * 1024)
-#define FS_CAPACITY      (256 * 1024 * 1024)
-#define FS_BLOCK_SIZE    4096
+#define FS_NDIRECT       12
+#define FS_MAX_FILE_SIZE (FS_NDIRECT * FS_BLOCK_SIZE)
 
 // One file per directory. Its inode number is its index in fs.inodes
 struct inode {
-    uint32_t mode;      // file type and permissions, as in st_mode; 0 = free
-    uint32_t nlink;     // how many directories entries point here
-    uint32_t uid, gid;  // owner
-    uint64_t size;      // length of the data in bytes
+    uint32_t mode;                  // file type and permissions, as in st_mode; 0 = free
+    uint32_t nlink;                 // how many directories entries point here
+    uint32_t uid, gid;              // owner
+    uint64_t size;                  // length of the data in bytes
     struct timespec atime, mtime, ctime;
-    char *data;         // the contents; NULL while size is 0
+    uint32_t direct[FS_NDIRECT];    // the data's block numbers; 0 = none
 };
 
 // One name in a directory. A directory's data is an array of these
@@ -31,12 +32,14 @@ struct fs_dirent {
 };
 
 struct fs {
+    struct disk *disk;
     struct inode inodes[FS_MAX_INODES];
-    uint64_t bytes_used;    // the data of all inodes together
+    uint8_t *block_used;        // one byte per block of the disk: 1 = in use
+    uint32_t free_blocks;
 };
 
 // All functions that can fail return a negative errno, like FUSE wants
-void fs_init(struct fs *fs);
+int fs_init(struct fs *fs, struct disk *disk);
 void fs_destroy(struct fs *fs);
 void fs_statfs(struct fs *fs, struct statvfs *sv);
 int fs_lookup(struct fs *fs, const char *path);
