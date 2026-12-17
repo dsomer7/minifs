@@ -19,7 +19,7 @@ static int alloc_inode(
     struct fs *fs, 
     uint32_t mode
 ) {
-    for (uint32_t ino = FS_ROOT_INO; ino < FS_MAX_INODES; ino++) {
+    for (uint32_t ino = FS_ROOT_INO; ino < fs->sb.ninodes; ino++) {
         struct inode *in = &fs->inodes[ino];
         if (in->mode == 0) {
             struct timespec t = now();
@@ -53,7 +53,7 @@ static void free_inode(struct fs *fs, uint32_t ino)
 // Find a free block, fill it with zeros, and return its number
 static int alloc_block(struct fs *fs) {
     static const char zeros[FS_BLOCK_SIZE];
-    for (uint32_t b = 1; b < fs->disk->nblocks; b++) {
+    for (uint32_t b = fs->sb.data_start; b < fs->sb.nblocks; b++) {
         if (!fs->block_used[b]) {
             int ret = disk_write(fs->disk, b, zeros);
             if (ret < 0)
@@ -73,23 +73,73 @@ static void free_block(struct fs *fs, uint32_t b) {
 }
 
 
-int fs_init(struct fs *fs, struct disk *disk) {
-    if (disk->nblocks < 2)
-        return -EINVAL;
-    memset(fs, 0, sizeof(*fs));
-    fs->disk = disk;
-    fs->block_used = calloc(disk->nblocks, 1);
-    if (fs->block_used == NULL)
-        return -ENOMEM;
-    fs->block_used[0] = 1;  // never handed out: block 0 means "no block"
-    fs->free_blocks = disk->nblocks - 1;
-    alloc_inode(fs, S_IFDIR | 0755);    // the root directory: inode 1
-    return 0;
+// Write an empty filesystem onto 'disk': plan the layout, zero the
+// bitmaps and the inode table, and write the superblock.
+int fs_format(struct disk *disk, struct fs_super *sb) {
+    uint32_t n = disk->nblocks;
+    uint32_t ninodes = n / 4;   // one inode per 16 KiB, like ext4
+    ninodes = (ninodes + FS_INODES_PER_BLOCK - 1) / FS_INODES_PER_BLOCK * FS_INODES_PER_BLOCK;
+    if (ninodes > FS_BITS_PER_BLOCK)
+        ninodes = FS_BITS_PER_BLOCK;    // what one bitmap block can track
+
+    *sb = (struct fs_super){
+        .magic = FS_MAGIC,
+        .version = FS_VERSION,
+        .block_size = FS_BLOCK_SIZE,
+        .nblocks = n,
+        .ninodes = ninodes,
+        .inode_bitmap = 1,
+        .block_bitmap = 2,
+    };
+    sb->inode_table = sb->block_bitmap + (n + FS_BITS_PER_BLOCK - 1) / FS_BITS_PER_BLOCK;
+    sb->data_start = sb->inode_table + ninodes / FS_INODES_PER_BLOCK;
+    if (sb->data_start >= n)
+        return -ENOSPC; // not even one data block
+    
+    char block[FS_BLOCK_SIZE];
+    memset(block, 0, sizeof(block));
+    for (uint32_t b = 1; b < sb->data_start; b++) {
+        int ret = disk_write(disk, b, block);
+        if (ret < 0)
+            return ret;
+    }
+    memcpy(block, sb, sizeof(*sb));
+    return disk_write(disk, 0, block);
 }
 
 
+int fs_mount(struct fs *fs, struct disk *disk) {
+    char block[FS_BLOCK_SIZE];
+    int ret = disk_read(disk, 0, block);
+    if (ret < 0)
+        return ret;
+    memset(fs, 0, sizeof(*fs));
+    memcpy(&fs->sb, block, sizeof(fs->sb));
+    if (fs->sb.magic != FS_MAGIC)
+        return -EMEDIUMTYPE;
+    if (fs->sb.version != FS_VERSION || fs->sb.block_size != FS_BLOCK_SIZE
+        || fs->sb.nblocks > disk->nblocks)
+        return -EINVAL;
+
+    fs->disk = disk;
+    fs->inodes = calloc(fs->sb.ninodes, sizeof(struct inode));
+    fs->block_used = calloc(fs->sb.nblocks, 1);
+    if (fs->inodes == NULL || fs->block_used == NULL) {
+        fs_destroy(fs);
+        return -ENOMEM;
+    }
+    for (uint32_t b = 0; b < fs->sb.data_start; b++)
+        fs->block_used[b] = 1; // the superblock, bitmaps and inode table
+    fs->free_blocks = fs->sb.nblocks - fs->sb.data_start;
+    alloc_inode(fs, S_IFDIR | 0755); // the root directory: inode 1
+    return 0;
+}   
+
+
 void fs_destroy(struct fs *fs) {
+    free(fs->inodes);
     free(fs->block_used);
+    fs->inodes = NULL;
     fs->block_used = NULL;
 }
 
@@ -100,7 +150,7 @@ void fs_statfs(
     struct statvfs *sv
 ) {
     uint32_t free_inodes = 0;
-    for (uint32_t ino = FS_ROOT_INO; ino < FS_MAX_INODES; ino++) {
+    for (uint32_t ino = FS_ROOT_INO; ino < fs->sb.ninodes; ino++) {
         if (fs->inodes[ino].mode == 0)
             free_inodes++;
     }
@@ -108,10 +158,10 @@ void fs_statfs(
     memset(sv, 0, sizeof(*sv));
     sv->f_bsize = FS_BLOCK_SIZE;
     sv->f_frsize = FS_BLOCK_SIZE;
-    sv->f_blocks = fs->disk->nblocks;
+    sv->f_blocks = fs->sb.nblocks;
     sv->f_bfree = fs->free_blocks;
     sv->f_bavail = sv->f_bfree;
-    sv->f_files = FS_MAX_INODES - FS_ROOT_INO;
+    sv->f_files = fs->sb.ninodes - FS_ROOT_INO;
     sv->f_ffree = free_inodes;
     sv->f_favail = free_inodes;
     sv->f_namemax = FS_NAME_MAX;

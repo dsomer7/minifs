@@ -23,6 +23,22 @@ int disk_open(struct disk *d, const char *path) {
 }
 
 
+// Create (or empty) the file at 'path' and make it 'nblocks' blocks long
+int disk_create(struct disk *d, const char *path, uint32_t nblocks) {
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0)
+        return -errno;
+    if (ftruncate(fd, (off_t)nblocks * FS_BLOCK_SIZE) < 0) {
+        int err = errno;
+        close(fd);
+        return -err;
+    }
+    d->fd = fd;
+    d->nblocks = nblocks;
+    return 0;
+}
+
+
 void disk_close(struct disk *d) {
     close(d->fd);
     d->fd = -1;

@@ -200,7 +200,7 @@ int main(int argc, char *argv[]) {
 
     int ret = disk_open(&disk, image);
     if (ret == 0)
-        ret = fs_init(&fs, &disk);
+        ret = fs_mount(&fs, &disk);
     if (ret < 0) {
         fprintf(stderr, "%s: %s\n", image, strerror(-ret));
         return 1;

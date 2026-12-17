@@ -5,7 +5,7 @@ set -u
 MNT=$(mktemp -d)
 IMG=$(mktemp)
 LOG=$(mktemp)
-truncate -s 64M "$IMG"
+./build/mkfs.minifs "$IMG" 64M > /dev/null
 ./build/minifs "$IMG" -f "$MNT" 2> "$LOG" &
 PID=$!
 
@@ -61,7 +61,7 @@ cd "$MNT"
 
 # --- an empty filesystem
 expect "empty root" "$(ls -A)" ""
-expect "free inodes" "$(stat -f -c %d .)" "1022"
+expect "free inodes" "$(stat -f -c %d .)" "4094"
 
 # --- files
 echo "hello" > a.txt
@@ -103,9 +103,9 @@ expect_error "create twice" "File exists" mkdir a.txt
 
 # --- deleting frees inodes and space
 rm a.txt big.txt c.txt
-expect "inodes freed" "$(stat -f -c %d .)" "1022"
-# Block 0 is never used, and the root keeps its block of empty slots
-expect "space freed" "$(stat -f -c %f .)" "16382"
+expect "inodes freed" "$(stat -f -c %d .)" "4094"
+# 131 blocks of metadata, and the root keeps its block of empty slots.
+expect "space freed" "$(stat -f -c %f .)" "16252"
 
 echo "$passed passed, $failed failed"
 [ "$failed" -eq 0 ]

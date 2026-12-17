@@ -1,12 +1,14 @@
 CC      = gcc
-CFLAGS  = -std=c17 -D_XOPEN_SOURCE=700 -Wall -Wextra -Werror -g $(shell pkg-config --cflags fuse3)
+CFLAGS  = -std=c17 -D_XOPEN_SOURCE=700 -Wall -Wextra -Werror -g -MMD -MP $(shell pkg-config --cflags fuse3)
 LDLIBS  = $(shell pkg-config --libs fuse3)
 
-SRCS = $(wildcard src/*.c)
-OBJS = $(SRCS:src/%.c=build/%.o)
+all: build/minifs build/mkfs.minifs
 
-build/minifs: $(OBJS)
-	$(CC) $(OBJS) -o $@ $(LDLIBS)
+build/minifs: build/main.o build/fs.o build/disk.o
+	$(CC) $^ -o $@ $(LDLIBS)
+
+build/mkfs.minifs: build/mkfs.o build/fs.o build/disk.o
+	$(CC) $^ -o $@
 
 build/%.o: src/%.c | build
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -14,10 +16,12 @@ build/%.o: src/%.c | build
 build:
 	mkdir -p build
 
-test: build/minifs
+test: all
 	./tests/run.sh
 
 clean:
 	rm -rf build
 
-.PHONY: test clean
+-include build/*.d
+
+.PHONY: all test clean

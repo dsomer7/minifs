@@ -9,12 +9,34 @@
 
 #include "disk.h"
 
-#define FS_MAX_INODES    1024
 #define FS_ROOT_INO      1
 #define FS_NAME_MAX      59
 #define FS_NDIRECT       12
 #define FS_MAX_FILE_SIZE (FS_NDIRECT * FS_BLOCK_SIZE)
 
+
+// ---------- The on-disk format ----------
+#define FS_MAGIC            0x53464E4D  // the bytes 4D 4E 46 53: "MNFS"
+#define FS_VERSION          1
+#define FS_INODE_SIZE       128
+#define FS_INODES_PER_BLOCK (FS_BLOCK_SIZE / FS_INODE_SIZE)
+#define FS_BITS_PER_BLOCK   (FS_BLOCK_SIZE * 8)
+
+
+// Block 0 of the image. Every number is stored little-endian.
+struct fs_super {
+    uint32_t magic;          // FS_MAGIC: "this is a minifs image"
+    uint32_t version;        // FS_VERSION: which version of the format
+    uint32_t block_size;     // FS_BLOCK_SIZE
+    uint32_t nblocks;        // the size of the image, in blocks
+    uint32_t ninodes;        // the size of the inode table, in inodes
+    uint32_t inode_bitmap;   // the first block of each region
+    uint32_t block_bitmap;
+    uint32_t inode_table;
+    uint32_t data_start;
+};
+
+// ---------- In memory ----------
 // One file per directory. Its inode number is its index in fs.inodes
 struct inode {
     uint32_t mode;                  // file type and permissions, as in st_mode; 0 = free
@@ -33,13 +55,15 @@ struct fs_dirent {
 
 struct fs {
     struct disk *disk;
-    struct inode inodes[FS_MAX_INODES];
-    uint8_t *block_used;        // one byte per block of the disk: 1 = in use
+    struct fs_super sb;     // a copy of the superblock
+    struct inode *inodes;   // sb.ninodes of them, still in memory
+    uint8_t *block_used;    // one byte per block of the disk: 1 = in use
     uint32_t free_blocks;
 };
 
 // All functions that can fail return a negative errno, like FUSE wants
-int fs_init(struct fs *fs, struct disk *disk);
+int fs_format(struct disk *disk, struct fs_super *sb);
+int fs_mount(struct fs *fs, struct disk *disk);
 void fs_destroy(struct fs *fs);
 void fs_statfs(struct fs *fs, struct statvfs *sv);
 int fs_lookup(struct fs *fs, const char *path);
