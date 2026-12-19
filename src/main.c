@@ -147,8 +147,7 @@ static int minifs_rmdir(const char *path) {
 
 static int minifs_statfs(const char *path, struct statvfs *sv) {
     (void)path;
-    fs_statfs(&fs, sv);
-    return 0;
+    return fs_statfs(&fs, sv);
 }
 
 

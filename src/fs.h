@@ -57,15 +57,13 @@ struct fs {
     struct disk *disk;
     struct fs_super sb;     // a copy of the superblock
     struct inode *inodes;   // sb.ninodes of them, still in memory
-    uint8_t *block_used;    // one byte per block of the disk: 1 = in use
-    uint32_t free_blocks;
 };
 
 // All functions that can fail return a negative errno, like FUSE wants
 int fs_format(struct disk *disk, struct fs_super *sb);
 int fs_mount(struct fs *fs, struct disk *disk);
 void fs_destroy(struct fs *fs);
-void fs_statfs(struct fs *fs, struct statvfs *sv);
+int fs_statfs(struct fs *fs, struct statvfs *sv);
 int fs_lookup(struct fs *fs, const char *path);
 void fs_stat(struct fs * fs, uint32_t ino, struct stat *st);
 int fs_read(struct fs * fs, uint32_t ino, void *buf, size_t size, off_t offset);

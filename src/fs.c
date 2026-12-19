@@ -14,62 +14,120 @@ static struct timespec now(void) {
 }
 
 
-// Find a free inode, fill it in, and return its number
-static int alloc_inode(
-    struct fs *fs, 
-    uint32_t mode
-) {
-    for (uint32_t ino = FS_ROOT_INO; ino < fs->sb.ninodes; ino++) {
-        struct inode *in = &fs->inodes[ino];
-        if (in->mode == 0) {
-            struct timespec t = now();
-            *in = (struct inode){
-                .mode = mode,
-                .nlink = S_ISDIR(mode) ? 2 : 1,
-                .uid = getuid(),
-                .gid = getgid(),
-                .atime = t,
-                .mtime = t,
-                .ctime = t,
-            };
-            return ino;
+// ---------- Bitmaps: bit n of a bitmap says wether thing n is in use ----------
+
+// Set bit 'n' of the bitmap that starts at block 'start' to 'value'
+static int bitmap_set(struct disk *d, uint32_t start, uint32_t n, int value) {
+    uint8_t block[FS_BLOCK_SIZE];
+    uint32_t b = start + n / FS_BITS_PER_BLOCK;
+    uint32_t i = n % FS_BITS_PER_BLOCK;
+    int ret = disk_read(d, b, block);
+    if (ret < 0)
+        return ret;
+    if (value)
+        block[i / 8] |= 1 << (i % 8);
+    else
+        block[i / 8] &= ~(1 << (i % 8));
+    return disk_write(d, b, block);
+}
+
+
+// Find a 0 among the first 'nbits' bits of the bitmap that starts at
+// block 'start', set it to 1, and return its number
+static int bitmap_alloc(struct disk *d, uint32_t start, uint32_t nbits) {
+    uint8_t block[FS_BLOCK_SIZE];
+    for (uint32_t b = 0; b * FS_BITS_PER_BLOCK < nbits; b++) {
+        int ret = disk_read(d, start + b, block);
+        if (ret < 0)
+            return ret;
+        for (uint32_t i = 0; i < FS_BLOCK_SIZE; i++) {
+            if (block[i] == 0xFF)
+                continue;   // all eight in use: next byte
+            int bit = 0;
+            while (block[i] & (1 << bit))
+                bit++;
+            uint32_t n = b * FS_BITS_PER_BLOCK + i * 8 + bit;
+            if (n >= nbits)
+                return -ENOSPC;
+            block[i] |= 1 << bit;
+            ret = disk_write(d, start + b, block);
+            return ret < 0 ? ret : (int)n;
         }
     }
     return -ENOSPC;
+}
+
+
+// How many of the first 'nbits' bits of the bitmap are 0
+static int64_t bitmap_count_free(struct disk *d, uint32_t start, uint32_t nbits) {
+    uint8_t block[FS_BLOCK_SIZE];
+    int64_t count = 0;
+    for (uint32_t n = 0; n < nbits; n++) {
+        uint32_t i = n % FS_BITS_PER_BLOCK;
+        if (i == 0) {
+            int ret = disk_read(d, start + n / FS_BITS_PER_BLOCK, block);
+            if (ret < 0)
+                return ret;
+        }
+        if (!(block[i / 8] & (1 << (i % 8))))
+            count++;
+    }
+    return count;
+}
+
+
+// ---------- Inodes and blocks ----------
+
+static void init_inode(struct inode *in, uint32_t mode) {
+    struct timespec t = now();
+    *in = (struct inode){
+        .mode = mode,
+        .nlink = S_ISDIR(mode) ? 2 : 1,
+        .uid = getuid(),
+        .gid = getgid(),
+        .atime = t,
+        .mtime = t,
+        .ctime = t,
+    };
+}
+
+
+// Take a free inode from the inode bitmap, fill it in, return its number
+static int alloc_inode(struct fs *fs, uint32_t mode) {
+    int ino = bitmap_alloc(fs->disk, fs->sb.inode_bitmap, fs->sb.ninodes);
+    if (ino < 0)
+        return ino;
+    init_inode(&fs->inodes[ino], mode);
+    return ino;
 }
 
 
 static int resize(struct fs *fs, struct inode *in, uint64_t size);
 
 
-static void free_inode(struct fs *fs, uint32_t ino)
-{
+static void free_inode(struct fs *fs, uint32_t ino) {
     struct inode *in = &fs->inodes[ino];
-    resize(fs, in, 0);          /* give its blocks back; can't fail */
-    memset(in, 0, sizeof(*in)); /* mode 0: free again */
+    resize(fs, in, 0);  // give its blocks back; can't fail
+    memset(in, 0, sizeof(*in));
+    bitmap_set(fs->disk, fs->sb.inode_bitmap, ino, 0);
 }
 
 
-// Find a free block, fill it with zeros, and return its number
+// Take a free block from the block bitmap, zero it, return its number
 static int alloc_block(struct fs *fs) {
     static const char zeros[FS_BLOCK_SIZE];
-    for (uint32_t b = fs->sb.data_start; b < fs->sb.nblocks; b++) {
-        if (!fs->block_used[b]) {
-            int ret = disk_write(fs->disk, b, zeros);
-            if (ret < 0)
-                return ret;
-            fs->block_used[b] = 1;
-            fs->free_blocks--;
-            return b;
-        }
-    }
-    return -ENOSPC;
+    int b = bitmap_alloc(fs->disk, fs->sb.block_bitmap, fs->sb.nblocks);
+    if (b < 0)
+        return b;
+    int ret = disk_write(fs->disk, b, zeros);
+    return ret < 0 ? ret : b;
 }
 
 
+// If the bitmap can't be written, the block stays marked as used:
+// lost space, but nothing breaks. So errors are ignored
 static void free_block(struct fs *fs, uint32_t b) {
-    fs->block_used[b] = 0;
-    fs->free_blocks++;
+    bitmap_set(fs->disk, fs->sb.block_bitmap, b, 0);
 }
 
 
@@ -103,7 +161,17 @@ int fs_format(struct disk *disk, struct fs_super *sb) {
         if (ret < 0)
             return ret;
     }
-    memcpy(block, sb, sizeof(*sb));
+    // Taken from the start: inodes 0 (never used) and 1 (the root), and
+    // the blocks of superblock, the bitmaps and the inode table.
+    int ret = 0;
+    for (uint32_t ino = 0; ino <= FS_ROOT_INO && ret == 0; ino++)
+        ret = bitmap_set(disk, sb->inode_bitmap, ino, 1);
+    for (uint32_t b = 0; b < sb->data_start && ret == 0; b++)
+        ret = bitmap_set(disk, sb->block_bitmap, b, 1);
+    if (ret < 0)
+        return ret;
+
+    memcpy(block, sb, sizeof(*sb)); // the superblock, last
     return disk_write(disk, 0, block);
 }
 
@@ -123,48 +191,42 @@ int fs_mount(struct fs *fs, struct disk *disk) {
 
     fs->disk = disk;
     fs->inodes = calloc(fs->sb.ninodes, sizeof(struct inode));
-    fs->block_used = calloc(fs->sb.nblocks, 1);
-    if (fs->inodes == NULL || fs->block_used == NULL) {
-        fs_destroy(fs);
+    if (fs->inodes == NULL)
         return -ENOMEM;
-    }
-    for (uint32_t b = 0; b < fs->sb.data_start; b++)
-        fs->block_used[b] = 1; // the superblock, bitmaps and inode table
-    fs->free_blocks = fs->sb.nblocks - fs->sb.data_start;
-    alloc_inode(fs, S_IFDIR | 0755); // the root directory: inode 1
+    // The root directory: mkfs marked inode 1 as used.
+    init_inode(&fs->inodes[FS_ROOT_INO], S_IFDIR | 0755);
     return 0;
-}   
+}
 
 
 void fs_destroy(struct fs *fs) {
     free(fs->inodes);
-    free(fs->block_used);
     fs->inodes = NULL;
-    fs->block_used = NULL;
 }
 
 
-// Numbers for df: sizes in blocks of FS_BLOCK_SIZE, and inode counts
-void fs_statfs(
-    struct fs *fs, 
-    struct statvfs *sv
-) {
-    uint32_t free_inodes = 0;
-    for (uint32_t ino = FS_ROOT_INO; ino < fs->sb.ninodes; ino++) {
-        if (fs->inodes[ino].mode == 0)
-            free_inodes++;
-    }
+// Numbers for df, counted in the bitmaps.
+int fs_statfs(struct fs *fs, struct statvfs *sv) {
+    int64_t free_blocks = bitmap_count_free(fs->disk, fs->sb.block_bitmap,
+                                            fs->sb.nblocks);
+    if (free_blocks < 0)
+        return free_blocks;
+    int64_t free_inodes = bitmap_count_free(fs->disk, fs->sb.inode_bitmap,
+                                            fs->sb.ninodes);
+    if (free_inodes < 0)
+        return free_inodes;
 
     memset(sv, 0, sizeof(*sv));
     sv->f_bsize = FS_BLOCK_SIZE;
     sv->f_frsize = FS_BLOCK_SIZE;
     sv->f_blocks = fs->sb.nblocks;
-    sv->f_bfree = fs->free_blocks;
-    sv->f_bavail = sv->f_bfree;
+    sv->f_bfree = free_blocks;
+    sv->f_bavail = free_blocks;
     sv->f_files = fs->sb.ninodes - FS_ROOT_INO;
     sv->f_ffree = free_inodes;
     sv->f_favail = free_inodes;
     sv->f_namemax = FS_NAME_MAX;
+    return 0;
 }
 
 
@@ -451,7 +513,7 @@ int fs_create(
         return ino;
     int ret = dir_add(fs, dir, name, ino);
     if (ret < 0) {
-        fs->inodes[ino].mode = 0; // give the inode back
+        free_inode(fs, ino); // give the inode back
         return ret;
     }
     if (S_ISDIR(mode))
