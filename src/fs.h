@@ -36,16 +36,25 @@ struct fs_super {
     uint32_t data_start;
 };
 
-// ---------- In memory ----------
-// One file per directory. Its inode number is its index in fs.inodes
+// A time, as stored on disk: struct timespec with fixed-width fields
+struct fs_time {
+    int64_t sec;    // seconds since the epoch
+    uint32_t nsec;  // and nanoseconds
+    uint32_t unused;
+};
+
+// One file or directory: entry 'ino' of the inode table
 struct inode {
     uint32_t mode;                  // file type and permissions, as in st_mode; 0 = free
-    uint32_t nlink;                 // how many directories entries point here
+    uint32_t nlink;                 // how many directory entries point here
     uint32_t uid, gid;              // owner
     uint64_t size;                  // length of the data in bytes
-    struct timespec atime, mtime, ctime;
+    struct fs_time atime, mtime, ctime;
     uint32_t direct[FS_NDIRECT];    // the data's block numbers; 0 = none
+    uint32_t indirect;
+    uint32_t double_indirect;
 };
+_Static_assert(sizeof(struct inode) == FS_INODE_SIZE, "an inode must fill exactly one slot of the inode table");
 
 // One name in a directory. A directory's data is an array of these
 struct fs_dirent {
@@ -53,10 +62,10 @@ struct fs_dirent {
     char name[FS_NAME_MAX + 1]; // NUL-terminated
 };
 
+// ---------- In memory ----------
 struct fs {
     struct disk *disk;
     struct fs_super sb;     // a copy of the superblock
-    struct inode *inodes;   // sb.ninodes of them, still in memory
 };
 
 // All functions that can fail return a negative errno, like FUSE wants
@@ -65,11 +74,11 @@ int fs_mount(struct fs *fs, struct disk *disk);
 void fs_destroy(struct fs *fs);
 int fs_statfs(struct fs *fs, struct statvfs *sv);
 int fs_lookup(struct fs *fs, const char *path);
-void fs_stat(struct fs * fs, uint32_t ino, struct stat *st);
+int fs_stat(struct fs * fs, uint32_t ino, struct stat *st);
 int fs_read(struct fs * fs, uint32_t ino, void *buf, size_t size, off_t offset);
 int fs_write(struct fs *fs, uint32_t ino, const void *buf, size_t size, off_t offset);
 int fs_truncate(struct fs *fs, uint32_t ino, uint64_t size);
-void fs_set_times(struct fs *fs, uint32_t ino, const struct timespec tv[2]);
+int fs_set_times(struct fs *fs, uint32_t ino, const struct timespec tv[2]);
 int fs_create(struct fs *fs, const char *path, uint32_t mode);
 int fs_unlink(struct fs *fs, const char *path);
 int fs_rmdir(struct fs *fs, const char *path);

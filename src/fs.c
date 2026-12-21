@@ -7,17 +7,22 @@
 #include <unistd.h>
 
 
-static struct timespec now(void) {
+static struct fs_time now(void) {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
-    return ts;
+    return (struct fs_time){.sec = ts.tv_sec, .nsec = ts.tv_nsec};
 }
 
 
 // ---------- Bitmaps: bit n of a bitmap says wether thing n is in use ----------
 
 // Set bit 'n' of the bitmap that starts at block 'start' to 'value'
-static int bitmap_set(struct disk *d, uint32_t start, uint32_t n, int value) {
+static int bitmap_set(
+    struct disk *d, 
+    uint32_t start, 
+    uint32_t n, 
+    int value
+) {
     uint8_t block[FS_BLOCK_SIZE];
     uint32_t b = start + n / FS_BITS_PER_BLOCK;
     uint32_t i = n % FS_BITS_PER_BLOCK;
@@ -34,7 +39,11 @@ static int bitmap_set(struct disk *d, uint32_t start, uint32_t n, int value) {
 
 // Find a 0 among the first 'nbits' bits of the bitmap that starts at
 // block 'start', set it to 1, and return its number
-static int bitmap_alloc(struct disk *d, uint32_t start, uint32_t nbits) {
+static int bitmap_alloc(
+    struct disk *d, 
+    uint32_t start, 
+    uint32_t nbits
+) {
     uint8_t block[FS_BLOCK_SIZE];
     for (uint32_t b = 0; b * FS_BITS_PER_BLOCK < nbits; b++) {
         int ret = disk_read(d, start + b, block);
@@ -59,7 +68,11 @@ static int bitmap_alloc(struct disk *d, uint32_t start, uint32_t nbits) {
 
 
 // How many of the first 'nbits' bits of the bitmap are 0
-static int64_t bitmap_count_free(struct disk *d, uint32_t start, uint32_t nbits) {
+static int64_t bitmap_count_free(
+    struct disk *d, 
+    uint32_t start, 
+    uint32_t nbits
+) {
     uint8_t block[FS_BLOCK_SIZE];
     int64_t count = 0;
     for (uint32_t n = 0; n < nbits; n++) {
@@ -78,8 +91,47 @@ static int64_t bitmap_count_free(struct disk *d, uint32_t start, uint32_t nbits)
 
 // ---------- Inodes and blocks ----------
 
-static void init_inode(struct inode *in, uint32_t mode) {
-    struct timespec t = now();
+// Inode 'ino' is entry 'ino' of the inode table: in block inode_table + ino / 32,
+// at byte (ino % 32) * 128 of that block
+static int read_inode(
+    struct fs *fs, 
+    uint32_t ino, 
+    struct inode *in
+) {
+    if (ino >= fs->sb.ninodes)
+        return -EIO;
+    char block[FS_BLOCK_SIZE];
+    uint32_t b = fs->sb.inode_table + ino / FS_INODES_PER_BLOCK;
+    int ret = disk_read(fs->disk, b, block);
+    if (ret < 0)
+        return ret;
+    memcpy(in, block + ino % FS_INODES_PER_BLOCK * FS_INODE_SIZE, FS_INODE_SIZE);
+    return 0;
+}
+
+
+static int write_inode(
+    struct fs *fs, 
+    uint32_t ino, 
+    const struct inode *in
+) {
+    if (ino >= fs->sb.ninodes)
+        return -EIO;
+    char block[FS_BLOCK_SIZE];
+    uint32_t b = fs->sb.inode_table + ino / FS_INODES_PER_BLOCK;
+    int ret = disk_read(fs->disk, b, block);
+    if (ret < 0)
+        return ret;
+    memcpy(block + ino % FS_INODES_PER_BLOCK * FS_INODE_SIZE, in, FS_INODE_SIZE);
+    return disk_write(fs->disk, b, block);
+}
+
+
+static void init_inode(
+    struct inode *in, 
+    uint32_t mode
+) {
+    struct fs_time t = now();
     *in = (struct inode){
         .mode = mode,
         .nlink = S_ISDIR(mode) ? 2 : 1,
@@ -92,23 +144,44 @@ static void init_inode(struct inode *in, uint32_t mode) {
 }
 
 
-// Take a free inode from the inode bitmap, fill it in, return its number
-static int alloc_inode(struct fs *fs, uint32_t mode) {
+// Take a free inode from the inode bitmap, write a new inode there, and return its number
+static int alloc_inode(
+    struct fs *fs, 
+    uint32_t mode
+) {
     int ino = bitmap_alloc(fs->disk, fs->sb.inode_bitmap, fs->sb.ninodes);
     if (ino < 0)
         return ino;
-    init_inode(&fs->inodes[ino], mode);
+    struct inode in;
+    init_inode(&in, mode);
+    int ret = write_inode(fs, ino, &in);
+    if (ret < 0) {
+        bitmap_set(fs->disk, fs->sb.inode_bitmap, ino, 0);
+        return ret;
+    }
     return ino;
 }
 
 
-static int resize(struct fs *fs, struct inode *in, uint64_t size);
+static int resize(
+    struct fs *fs, 
+    struct inode *in, 
+    uint64_t size
+);
 
 
-static void free_inode(struct fs *fs, uint32_t ino) {
-    struct inode *in = &fs->inodes[ino];
-    resize(fs, in, 0);  // give its blocks back; can't fail
-    memset(in, 0, sizeof(*in));
+
+// Give back an inode's blocks, zero it on disk, and clear its bit.
+// Like free_block, it ignores errors: the worst case is lost space
+static void free_inode(
+    struct fs *fs, 
+    uint32_t ino
+) {
+    struct inode in;
+    if (read_inode(fs, ino, &in) == 0)
+        resize(fs, &in, 0);
+    memset(&in, 0, sizeof(in));
+    write_inode(fs, ino, &in);
     bitmap_set(fs->disk, fs->sb.inode_bitmap, ino, 0);
 }
 
@@ -126,14 +199,20 @@ static int alloc_block(struct fs *fs) {
 
 // If the bitmap can't be written, the block stays marked as used:
 // lost space, but nothing breaks. So errors are ignored
-static void free_block(struct fs *fs, uint32_t b) {
+static void free_block(
+    struct fs *fs, 
+    uint32_t b
+) {  
     bitmap_set(fs->disk, fs->sb.block_bitmap, b, 0);
 }
 
 
 // Write an empty filesystem onto 'disk': plan the layout, zero the
 // bitmaps and the inode table, and write the superblock.
-int fs_format(struct disk *disk, struct fs_super *sb) {
+int fs_format(
+    struct disk *disk,
+    struct fs_super *sb
+) {
     uint32_t n = disk->nblocks;
     uint32_t ninodes = n / 4;   // one inode per 16 KiB, like ext4
     ninodes = (ninodes + FS_INODES_PER_BLOCK - 1) / FS_INODES_PER_BLOCK * FS_INODES_PER_BLOCK;
@@ -176,7 +255,10 @@ int fs_format(struct disk *disk, struct fs_super *sb) {
 }
 
 
-int fs_mount(struct fs *fs, struct disk *disk) {
+int fs_mount(
+    struct fs *fs, 
+    struct disk *disk
+) {
     char block[FS_BLOCK_SIZE];
     int ret = disk_read(disk, 0, block);
     if (ret < 0)
@@ -190,29 +272,27 @@ int fs_mount(struct fs *fs, struct disk *disk) {
         return -EINVAL;
 
     fs->disk = disk;
-    fs->inodes = calloc(fs->sb.ninodes, sizeof(struct inode));
-    if (fs->inodes == NULL)
-        return -ENOMEM;
-    // The root directory: mkfs marked inode 1 as used.
-    init_inode(&fs->inodes[FS_ROOT_INO], S_IFDIR | 0755);
-    return 0;
+    // the root directory: mkfs marked inode 1 as used, and every mount starts it again, empty
+    struct inode root;
+    init_inode(&root, S_IFDIR | 0755);
+    return write_inode(fs, FS_ROOT_INO, &root);
 }
 
 
 void fs_destroy(struct fs *fs) {
-    free(fs->inodes);
-    fs->inodes = NULL;
+    (void)fs;   // Nothing in memory to free anymore
 }
 
 
 // Numbers for df, counted in the bitmaps.
-int fs_statfs(struct fs *fs, struct statvfs *sv) {
-    int64_t free_blocks = bitmap_count_free(fs->disk, fs->sb.block_bitmap,
-                                            fs->sb.nblocks);
+int fs_statfs(
+    struct fs *fs, 
+    struct statvfs *sv
+) {
+    int64_t free_blocks = bitmap_count_free(fs->disk, fs->sb.block_bitmap, fs->sb.nblocks);
     if (free_blocks < 0)
         return free_blocks;
-    int64_t free_inodes = bitmap_count_free(fs->disk, fs->sb.inode_bitmap,
-                                            fs->sb.ninodes);
+    int64_t free_inodes = bitmap_count_free(fs->disk, fs->sb.inode_bitmap, fs->sb.ninodes);
     if (free_inodes < 0)
         return free_inodes;
 
@@ -277,12 +357,21 @@ static int resize(
 }
 
 
-int fs_read(struct fs *fs, uint32_t ino, void *buf, size_t size, off_t offset) {
-    struct inode *in = &fs->inodes[ino];
-    if ((uint64_t)offset >= in->size)
+int fs_read(
+    struct fs *fs, 
+    uint32_t ino, 
+    void *buf, 
+    size_t size, 
+    off_t offset
+) {
+    struct inode in;
+    int ret = read_inode(fs, ino, &in);
+    if (ret < 0)
+        return ret;
+    if ((uint64_t)offset >= in.size)
         return 0;
-    if (offset + size > in->size)
-        size = in->size - offset;
+    if (offset + size > in.size)
+        size = in.size - offset;
 
     char block[FS_BLOCK_SIZE];
     size_t done = 0;
@@ -292,7 +381,7 @@ int fs_read(struct fs *fs, uint32_t ino, void *buf, size_t size, off_t offset) {
         size_t n = FS_BLOCK_SIZE - start;
         if (n > size - done)
             n = size - done;
-        int ret = disk_read(fs->disk, in->direct[pos / FS_BLOCK_SIZE], block);
+        ret = disk_read(fs->disk, in.direct[pos / FS_BLOCK_SIZE], block);
         if (ret < 0)
             return ret;
         memcpy((char *)buf + done, block + start, n);
@@ -302,10 +391,19 @@ int fs_read(struct fs *fs, uint32_t ino, void *buf, size_t size, off_t offset) {
 }
 
 
-int fs_write(struct fs *fs, uint32_t ino, const void *buf, size_t size, off_t offset) {
-    struct inode *in = &fs->inodes[ino];
-    if (offset + size > in->size) {
-        int ret = resize(fs, in, offset + size);
+int fs_write(
+    struct fs *fs,
+    uint32_t ino, 
+    const void *buf, 
+    size_t size, 
+    off_t offset
+) {
+    struct inode in;
+    int ret = read_inode(fs, ino, &in);
+    if (ret < 0)
+        return ret;
+    if (offset + size > in.size) {
+        ret = resize(fs, &in, offset + size);
         if (ret < 0)
             return ret;
     }
@@ -314,24 +412,25 @@ int fs_write(struct fs *fs, uint32_t ino, const void *buf, size_t size, off_t of
     size_t done = 0;
     while (done < size) {
         uint64_t pos = offset + done;
-        uint32_t b = in->direct[pos / FS_BLOCK_SIZE];
+        uint32_t b = in.direct[pos / FS_BLOCK_SIZE];
         size_t start = pos % FS_BLOCK_SIZE;
         size_t n = FS_BLOCK_SIZE - start;
         if (n > size - done)
             n = size - done;
-        if (n < FS_BLOCK_SIZE) {    // part of a block: read it first
-            int ret = disk_read(fs->disk, b, block);
+        if (n < FS_BLOCK_SIZE) {    // part of the block: read it first
+            ret = disk_read(fs->disk, b, block);
             if (ret < 0)
                 return ret;
         }
         memcpy(block + start, (const char *)buf + done, n);
-        int ret = disk_write(fs->disk, b, block);
+        ret = disk_write(fs->disk, b, block);
         if (ret < 0)
             return ret;
         done += n;
     }
-    in->mtime = in->ctime = now();
-    return size;
+    in.mtime = in.ctime = now();
+    ret = write_inode(fs, ino, &in);
+    return ret < 0 ? ret : (int)size;
 }
 
 
@@ -340,32 +439,39 @@ int fs_truncate(
     uint32_t ino, 
     uint64_t size
 ) {
-    struct inode *in = &fs->inodes[ino];
-    int ret = resize(fs, in, size);
+    struct inode in;
+    int ret = read_inode(fs, ino, &in);
     if (ret < 0)
         return ret;
-    in->mtime = in->ctime = now();
-    return 0;
+    ret = resize(fs, &in, size);
+    if (ret < 0)
+        return ret;
+    in.mtime = in.ctime = now();
+    return write_inode(fs, ino, &in);
 }
 
 // Set the access and modification times. Like utimensat(2): tv == NULL
 // means "now" for both, and each one can be UTIME_NOW or UTIME_OMIT
-void fs_set_times(
+int fs_set_times(
     struct fs *fs, 
     uint32_t ino, 
     const struct timespec tv[2]
 ) {
-    struct inode *in = &fs->inodes[ino];
-    struct timespec t = now();
-    struct timespec *times[2] = {&in->atime, &in->mtime};
+    struct inode in;
+    int ret = read_inode(fs, ino, &in);
+    if (ret < 0)
+        return ret;
+    struct fs_time t = now();
+    struct fs_time *times[2] = {&in.atime, &in.mtime};
 
     for (int i = 0; i < 2; i++) {
         if (tv == NULL || tv[i].tv_nsec == UTIME_NOW)
             *times[i] = t;
         else if (tv[i].tv_nsec != UTIME_OMIT)
-            *times[i] = tv[i];
+            *times[i] = (struct fs_time){.sec = tv[i].tv_sec, .nsec = tv[i].tv_nsec};
     }
-    in->ctime = t;
+    in.ctime = t;
+    return write_inode(fs, ino, &in);
 }
 
 
@@ -456,7 +562,11 @@ int fs_lookup(
         size_t len = strcspn(path, "/");
         if (len > FS_NAME_MAX)
             return -ENAMETOOLONG;
-        if (!S_ISDIR(fs->inodes[ino].mode))
+        struct inode in;
+        int ret = read_inode(fs, ino, &in);
+        if (ret < 0)
+            return ret;
+        if (!S_ISDIR(in.mode))
             return -ENOTDIR;
         memcpy(name, path, len);
         name[len] = '\0';
@@ -489,9 +599,29 @@ static int lookup_parent(
     int dir = fs_lookup(fs, parent);
     if (dir < 0)
         return dir;
-    if (!S_ISDIR(fs->inodes[dir].mode))
+    struct inode in;
+    int ret = read_inode(fs, dir, &in);
+    if (ret < 0)
+        return ret;
+    if (!S_ISDIR(in.mode))
         return -ENOTDIR;
     return dir;
+}
+
+
+// Add one to the link count of inode 'ino' (delta 1), or take one away (delta -1)
+static int add_link(
+    struct fs *fs, 
+    uint32_t ino, 
+    int delta
+) {
+    struct inode in;
+    int ret = read_inode(fs, ino, &in);
+    if (ret < 0)
+        return ret;
+    in.nlink += delta;
+    in.ctime = now();
+    return write_inode(fs, ino, &in);
 }
 
 
@@ -512,17 +642,20 @@ int fs_create(
     if (ino < 0)
         return ino;
     int ret = dir_add(fs, dir, name, ino);
+    if (ret == 0 && S_ISDIR(mode))
+        ret = add_link(fs, dir, 1); // the new directory's ".."
     if (ret < 0) {
-        free_inode(fs, ino); // give the inode back
+        free_inode(fs, ino);    // give the inode back
         return ret;
     }
-    if (S_ISDIR(mode))
-        fs->inodes[dir].nlink++; // the new directory's ".."
     return ino;
 }
 
 
-int fs_unlink(struct fs *fs, const char *path) {
+int fs_unlink(
+    struct fs *fs, 
+    const char *path
+) {
     char name[FS_NAME_MAX + 1];
     int dir = lookup_parent(fs, path, name);
     if (dir < 0)
@@ -530,22 +663,28 @@ int fs_unlink(struct fs *fs, const char *path) {
     int ino = dir_find(fs, dir, name);
     if (ino < 0)
         return ino;
-    struct inode *in = &fs->inodes[ino];
-    if (S_ISDIR(in->mode))
-        return -EISDIR;
-
-    int ret = dir_remove(fs, dir, name);
+    struct inode in;
+    int ret = read_inode(fs, ino, &in);
     if (ret < 0)
         return ret;
-    in->nlink--;
-    in->ctime = now();
-    if (in->nlink == 0)
+    if (S_ISDIR(in.mode))
+        return -EISDIR;
+
+    ret = dir_remove(fs, dir, name);
+    if (ret < 0)
+        return ret;
+    if (in.nlink == 1) {
         free_inode(fs, ino);
-    return 0;
+        return 0;
+    }
+    return add_link(fs, ino, -1);
 }
 
 
-int fs_rmdir(struct fs *fs, const char *path) {
+int fs_rmdir(
+    struct fs *fs, 
+    const char *path
+) {
     char name[FS_NAME_MAX + 1];
     int dir = lookup_parent(fs, path, name);
     if (dir < 0)
@@ -553,35 +692,43 @@ int fs_rmdir(struct fs *fs, const char *path) {
     int ino = dir_find(fs, dir, name);
     if (ino < 0)
         return ino;
-    if (!S_ISDIR(fs->inodes[ino].mode))
+    struct inode in;
+    int ret = read_inode(fs, ino, &in);
+    if (ret < 0)
+        return ret;
+    if (!S_ISDIR(in.mode))
         return -ENOTDIR;
     if (!dir_is_empty(fs, ino))
         return -ENOTEMPTY;
 
-    int ret = dir_remove(fs, dir, name);
+    ret = dir_remove(fs, dir, name);
     if (ret < 0)
         return ret;
-    fs->inodes[dir].nlink--; // its ".." is gone
     free_inode(fs, ino);
-    return 0;
+    return add_link(fs, dir, -1);    // it's ".." is gone
 }
 
 
-void fs_stat(
+int fs_stat(
     struct fs *fs, 
     uint32_t ino, 
     struct stat *st
 ) {
-    const struct inode *in = &fs->inodes[ino];
+    struct inode in;
+    int ret = read_inode(fs, ino, &in);
+    if (ret < 0)
+        return ret;
     memset(st, 0, sizeof(*st));
     st->st_ino = ino;
-    st->st_mode = in->mode;
-    st->st_nlink = in->nlink;
-    st->st_uid = in->uid;
-    st->st_gid = in->gid;
-    st->st_size = in->size;
-    st->st_blocks = (in->size + FS_BLOCK_SIZE - 1) / FS_BLOCK_SIZE * (FS_BLOCK_SIZE / 512);
-    st->st_atim = in->atime;
-    st->st_mtim = in->mtime;
-    st->st_ctim = in->ctime;
+    st->st_mode = in.mode;
+    st->st_nlink = in.nlink;
+    st->st_uid = in.uid;
+    st->st_gid = in.gid;
+    st->st_size = in.size;
+    st->st_blocks = (in.size + FS_BLOCK_SIZE - 1) / FS_BLOCK_SIZE
+                    * (FS_BLOCK_SIZE / 512);
+    st->st_atim = (struct timespec){in.atime.sec, in.atime.nsec};
+    st->st_mtim = (struct timespec){in.mtime.sec, in.mtime.nsec};
+    st->st_ctim = (struct timespec){in.ctime.sec, in.ctime.nsec};
+    return 0;
 }

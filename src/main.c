@@ -25,8 +25,7 @@ static int minifs_getattr(const char *path, struct stat *st,
     int ino = fs_lookup(&fs, path);
     if (ino < 0)
         return ino;
-    fs_stat(&fs, ino, st);
-    return 0;
+    return fs_stat(&fs, ino, st);
 }
 
 static int minifs_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
@@ -124,8 +123,7 @@ static int minifs_utimens(
     int ino = fs_lookup(&fs, path);
     if (ino < 0)
         return ino;
-    fs_set_times(&fs, ino, tv);
-    return 0;
+    return fs_set_times(&fs, ino, tv);
 }
 
 
