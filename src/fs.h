@@ -16,11 +16,13 @@
 
 
 // ---------- The on-disk format ----------
-#define FS_MAGIC            0x53464E4D  // the bytes 4D 4E 46 53: "MNFS"
-#define FS_VERSION          1
-#define FS_INODE_SIZE       128
-#define FS_INODES_PER_BLOCK (FS_BLOCK_SIZE / FS_INODE_SIZE)
-#define FS_BITS_PER_BLOCK   (FS_BLOCK_SIZE * 8)
+#define FS_MAGIC                0x53464E4D  // the bytes 4D 4E 46 53: "MNFS"
+#define FS_VERSION              1
+#define FS_INODE_SIZE           128
+#define FS_INODES_PER_BLOCK     (FS_BLOCK_SIZE / FS_INODE_SIZE)
+#define FS_BITS_PER_BLOCK       (FS_BLOCK_SIZE * 8)
+#define FS_DIRENT_SIZE          64
+#define FS_DIRENTS_PER_BLOCK    (FS_BLOCK_SIZE / FS_DIRENT_SIZE)
 
 
 // Block 0 of the image. Every number is stored little-endian.
@@ -56,11 +58,12 @@ struct inode {
 };
 _Static_assert(sizeof(struct inode) == FS_INODE_SIZE, "an inode must fill exactly one slot of the inode table");
 
-// One name in a directory. A directory's data is an array of these
+// One name in a directory. Each block of a directory holds FS_DIRENTS_PER_BLOCK of these.
 struct fs_dirent {
     uint32_t ino;               // 0 = unused slot
     char name[FS_NAME_MAX + 1]; // NUL-terminated
 };
+_Static_assert(sizeof(struct fs_dirent) == FS_DIRENT_SIZE, "a directory entry must be exactly 64 bytes");
 
 // ---------- In memory ----------
 struct fs {

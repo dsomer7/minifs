@@ -127,10 +127,7 @@ static int write_inode(
 }
 
 
-static void init_inode(
-    struct inode *in, 
-    uint32_t mode
-) {
+static void init_inode(struct inode *in, uint32_t mode) {
     struct fs_time t = now();
     *in = (struct inode){
         .mode = mode,
@@ -145,10 +142,7 @@ static void init_inode(
 
 
 // Take a free inode from the inode bitmap, write a new inode there, and return its number
-static int alloc_inode(
-    struct fs *fs, 
-    uint32_t mode
-) {
+static int alloc_inode(struct fs *fs, uint32_t mode) {
     int ino = bitmap_alloc(fs->disk, fs->sb.inode_bitmap, fs->sb.ninodes);
     if (ino < 0)
         return ino;
@@ -173,10 +167,7 @@ static int resize(
 
 // Give back an inode's blocks, zero it on disk, and clear its bit.
 // Like free_block, it ignores errors: the worst case is lost space
-static void free_inode(
-    struct fs *fs, 
-    uint32_t ino
-) {
+static void free_inode(struct fs *fs, uint32_t ino) {
     struct inode in;
     if (read_inode(fs, ino, &in) == 0)
         resize(fs, &in, 0);
@@ -199,20 +190,17 @@ static int alloc_block(struct fs *fs) {
 
 // If the bitmap can't be written, the block stays marked as used:
 // lost space, but nothing breaks. So errors are ignored
-static void free_block(
-    struct fs *fs, 
-    uint32_t b
-) {  
+static void free_block(struct fs *fs, uint32_t b) {  
     bitmap_set(fs->disk, fs->sb.block_bitmap, b, 0);
 }
 
 
+static int dir_add(struct fs *fs, uint32_t dir, const char *name, uint32_t ino);
+
+
 // Write an empty filesystem onto 'disk': plan the layout, zero the
 // bitmaps and the inode table, and write the superblock.
-int fs_format(
-    struct disk *disk,
-    struct fs_super *sb
-) {
+int fs_format(struct disk *disk, struct fs_super *sb) {
     uint32_t n = disk->nblocks;
     uint32_t ninodes = n / 4;   // one inode per 16 KiB, like ext4
     ninodes = (ninodes + FS_INODES_PER_BLOCK - 1) / FS_INODES_PER_BLOCK * FS_INODES_PER_BLOCK;
@@ -250,15 +238,25 @@ int fs_format(
     if (ret < 0)
         return ret;
 
+    // The root directory, with its "." and ".." the root is its own parent.
+    // The functions that do this need a struct fs.
+    struct fs fs = {.disk = disk, .sb = *sb};
+    struct inode root;
+    init_inode(&root, S_IFDIR | 0755);
+    ret = write_inode(&fs, FS_ROOT_INO, &root);
+    if (ret == 0)
+        ret = dir_add(&fs, FS_ROOT_INO, ".", FS_ROOT_INO);
+    if (ret == 0)
+        ret = dir_add(&fs, FS_ROOT_INO, "..", FS_ROOT_INO);
+    if (ret < 0)
+        return ret;
+
     memcpy(block, sb, sizeof(*sb)); // the superblock, last
     return disk_write(disk, 0, block);
 }
 
 
-int fs_mount(
-    struct fs *fs, 
-    struct disk *disk
-) {
+int fs_mount(struct fs *fs, struct disk *disk) {
     char block[FS_BLOCK_SIZE];
     int ret = disk_read(disk, 0, block);
     if (ret < 0)
@@ -272,10 +270,7 @@ int fs_mount(
         return -EINVAL;
 
     fs->disk = disk;
-    // the root directory: mkfs marked inode 1 as used, and every mount starts it again, empty
-    struct inode root;
-    init_inode(&root, S_IFDIR | 0755);
-    return write_inode(fs, FS_ROOT_INO, &root);
+    return 0;
 }
 
 
@@ -285,10 +280,7 @@ void fs_destroy(struct fs *fs) {
 
 
 // Numbers for df, counted in the bitmaps.
-int fs_statfs(
-    struct fs *fs, 
-    struct statvfs *sv
-) {
+int fs_statfs(struct fs *fs, struct statvfs *sv) {
     int64_t free_blocks = bitmap_count_free(fs->disk, fs->sb.block_bitmap, fs->sb.nblocks);
     if (free_blocks < 0)
         return free_blocks;
@@ -475,40 +467,50 @@ int fs_set_times(
 }
 
 
+// ---------- Directories: blocks of FS_DIRENTS_PER_BLOCK entries ----------
+
 // The inode number that 'name' has in directory 'dir', or -ENOENT
 static int dir_find(
     struct fs *fs, 
     uint32_t dir, 
     const char *name
 ) {
-    struct fs_dirent de;
-    for (off_t off = 0; fs_read(fs, dir, &de, sizeof(de), off) > 0;
-         off += sizeof(de)) {
-        if (de.ino != 0 && strcmp(de.name, name) == 0)
-            return de.ino;
+    struct fs_dirent des[FS_DIRENTS_PER_BLOCK];
+    int n;
+    for (off_t off = 0; (n = fs_read(fs, dir, des, FS_BLOCK_SIZE, off)) > 0; off += FS_BLOCK_SIZE) {
+        for (int i = 0; i < FS_DIRENTS_PER_BLOCK; i++) {
+            if (des[i].ino != 0 && strcmp(des[i].name, name) == 0)
+                return des[i].ino;
+        }
     }
-    return -ENOENT;
+    return n < 0 ? n : -ENOENT;
 }
 
 
-// Add the entry 'name' -> 'ino' to directory 'dir': in the first unused
-// slot, or at the end if there is none
+// Add the entry 'name' -> 'ino' to directory 'dir': in the first unused slot, or in a new block at the end if every block is full
 static int dir_add(
     struct fs *fs, 
     uint32_t dir, 
     const char *name, 
     uint32_t ino
 ) {
-    struct fs_dirent de;
-    off_t off = 0;
-    while (fs_read(fs, dir, &de, sizeof(de), off) > 0 && de.ino != 0)
-        off += sizeof(de);
-
-    memset(&de, 0, sizeof(de));
-    de.ino = ino;
-    strcpy(de.name, name);
-    int ret = fs_write(fs, dir, &de, sizeof(de), off);
-    return ret < 0 ? ret : 0;
+    struct fs_dirent des[FS_DIRENTS_PER_BLOCK];
+    for (off_t off = 0;; off += FS_BLOCK_SIZE) {
+        int n = fs_read(fs, dir, des, FS_BLOCK_SIZE, off);
+        if (n < 0)
+            return n;
+        if (n == 0)     // past the end: a new, empty block
+            memset(des, 0, sizeof(des));
+        for (int i = 0; i < FS_DIRENTS_PER_BLOCK; i++) {
+            if (des[i].ino == 0) {
+                memset(&des[i], 0, sizeof(des[i]));
+                des[i].ino = ino;
+                strcpy(des[i].name, name);
+                int ret = fs_write(fs, dir, des, FS_BLOCK_SIZE, off);
+                return ret < 0 ? ret : 0;
+            }
+        }
+    }
 }
 
 
@@ -518,38 +520,37 @@ static int dir_remove(
     uint32_t dir, 
     const char *name
 ) {
-    struct fs_dirent de;
-    for (off_t off = 0; fs_read(fs, dir, &de, sizeof(de), off) > 0;
-         off += sizeof(de)) {
-        if (de.ino != 0 && strcmp(de.name, name) == 0) {
-            memset(&de, 0, sizeof(de));
-            int ret = fs_write(fs, dir, &de, sizeof(de), off);
-            return ret < 0 ? ret : 0;
+    struct fs_dirent des[FS_DIRENTS_PER_BLOCK];
+    int n;
+    for (off_t off = 0; (n = fs_read(fs, dir, des, FS_BLOCK_SIZE, off)) > 0; off += FS_BLOCK_SIZE) {
+        for (int i = 0; i < FS_DIRENTS_PER_BLOCK; i++) {
+            if (des[i].ino != 0 && strcmp(des[i].name, name) == 0) {
+                memset(&des[i], 0, sizeof(des[i]));
+                int ret = fs_write(fs, dir, des, FS_BLOCK_SIZE, off);
+                return ret < 0 ? ret : 0;
+            }
         }
     }
-    return -ENOENT;
+    return n < 0 ? n : -ENOENT;
 }
 
 
-static int dir_is_empty(
-    struct fs *fs, 
-    uint32_t dir
-) {
-    struct fs_dirent de;
-    for (off_t off = 0; fs_read(fs, dir, &de, sizeof(de), off) > 0;
-         off += sizeof(de)) {
-        if (de.ino != 0)
-            return 0;
+// 1 if directory 'dir' holds nothing but "." and "..", 0 if holds more
+static int dir_is_empty(struct fs *fs, uint32_t dir) {
+    struct fs_dirent des[FS_DIRENTS_PER_BLOCK];
+    int n;
+    for (off_t off = 0; (n = fs_read(fs, dir, des, FS_BLOCK_SIZE, off)) > 0; off += FS_BLOCK_SIZE) {
+        for (int i = 0; i < FS_DIRENTS_PER_BLOCK; i++) {
+            if (des[i].ino != 0 && strcmp(des[i].name, ".") != 0 && strcmp(des[i].name, "..") != 0)
+                return 0;
+        }
     }
-    return 1;
+    return n < 0 ? n : 1;
 }
 
 
 // Walk a path like "/docs/notes.txt" from the root, one name at a time
-int fs_lookup(
-    struct fs *fs, 
-    const char *path
-) {
+int fs_lookup(struct fs *fs, const char *path) {
     int ino = FS_ROOT_INO;
     char name[FS_NAME_MAX + 1];
 
@@ -641,7 +642,14 @@ int fs_create(
     int ino = alloc_inode(fs, mode);
     if (ino < 0)
         return ino;
-    int ret = dir_add(fs, dir, name, ino);
+    int ret = 0;
+    if (S_ISDIR(mode)) {    // a new directory starts with "." and ".."
+        ret = dir_add(fs, ino, ".", ino);
+        if (ret == 0)
+            ret = dir_add(fs, ino, "..", ino);
+    }
+    if (ret == 0)
+        ret = dir_add(fs, dir, name, ino);
     if (ret == 0 && S_ISDIR(mode))
         ret = add_link(fs, dir, 1); // the new directory's ".."
     if (ret < 0) {
@@ -652,10 +660,7 @@ int fs_create(
 }
 
 
-int fs_unlink(
-    struct fs *fs, 
-    const char *path
-) {
+int fs_unlink(struct fs *fs, const char *path) {
     char name[FS_NAME_MAX + 1];
     int dir = lookup_parent(fs, path, name);
     if (dir < 0)
@@ -681,10 +686,7 @@ int fs_unlink(
 }
 
 
-int fs_rmdir(
-    struct fs *fs, 
-    const char *path
-) {
+int fs_rmdir(struct fs *fs, const char *path) {
     char name[FS_NAME_MAX + 1];
     int dir = lookup_parent(fs, path, name);
     if (dir < 0)
@@ -698,7 +700,10 @@ int fs_rmdir(
         return ret;
     if (!S_ISDIR(in.mode))
         return -ENOTDIR;
-    if (!dir_is_empty(fs, ino))
+    ret = dir_is_empty(fs, ino);
+    if (ret < 0)
+        return ret;
+    if (!ret)
         return -ENOTEMPTY;
 
     ret = dir_remove(fs, dir, name);

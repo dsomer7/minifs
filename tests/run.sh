@@ -86,6 +86,10 @@ mkdir -p d1/d2
 echo "deep" > d1/d2/x.txt
 expect "nested file" "$(cat d1/d2/x.txt)" "deep"
 expect "links of a directory" "$(stat -c %h d1)" "3"
+expect "a directory is a block" "$(stat -c %s d1)" "4096"
+expect "dot and dot-dot" "$(ls -fa d1 | tr '\n' ' ')" ". .. d2 "
+for i in $(seq 62); do : > d1/f$i; done
+expect "a 65th entry needs a 2nd block" "$(stat -c %s d1)" "8192"
 expect_error "rmdir non-empty" "Directory not empty" rmdir d1/d2
 expect_error "rm a directory" "Is a directory" rm d1
 rm -r d1

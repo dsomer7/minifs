@@ -18,9 +18,11 @@ static void *minifs_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
     return NULL;
 }
 
-static int minifs_getattr(const char *path, struct stat *st,
-                          struct fuse_file_info *fi)
-{
+static int minifs_getattr(
+    const char *path, 
+    struct stat *st,
+    struct fuse_file_info *fi
+) {
     (void)fi;
     int ino = fs_lookup(&fs, path);
     if (ino < 0)
@@ -28,10 +30,14 @@ static int minifs_getattr(const char *path, struct stat *st,
     return fs_stat(&fs, ino, st);
 }
 
-static int minifs_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
-                          off_t offset, struct fuse_file_info *fi,
-                          enum fuse_readdir_flags flags)
-{
+static int minifs_readdir(
+    const char *path, 
+    void *buf, 
+    fuse_fill_dir_t filler,
+    off_t offset, 
+    struct fuse_file_info *fi,
+    enum fuse_readdir_flags flags
+) {
     (void)offset;
     (void)fi;
     (void)flags;
@@ -39,21 +45,20 @@ static int minifs_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
     if (ino < 0)
         return ino;
 
-    filler(buf, ".", NULL, 0, 0);
-    filler(buf, "..", NULL, 0, 0);
-    struct fs_dirent de;
-    for (off_t off = 0; fs_read(&fs, ino, &de, sizeof(de), off) > 0;
-         off += sizeof(de)) {
-        if (de.ino != 0)
-            filler(buf, de.name, NULL, 0, 0);
+    struct fs_dirent des[FS_DIRENTS_PER_BLOCK];
+    int n;
+    for (off_t off = 0; (n = fs_read(&fs, ino, des, FS_BLOCK_SIZE, off)) > 0;
+         off += FS_BLOCK_SIZE) {
+        for (int i = 0; i < FS_DIRENTS_PER_BLOCK; i++) {
+            if (des[i].ino != 0)
+                filler(buf, des[i].name, NULL, 0, 0);
+        }
     }
-    return 0;
+    return n < 0 ? n : 0;
 }
 
 
-static int minifs_open(
-    const char *path, 
-    struct fuse_file_info *fi
+static int minifs_open(const char *path, struct fuse_file_info *fi
 ) {
     int ino = fs_lookup(&fs, path);
     if (ino < 0)
@@ -68,9 +73,13 @@ static int minifs_open(
 }
 
 
-static int minifs_read(const char *path, char *buf, size_t size, off_t offset,
-                       struct fuse_file_info *fi)
-{
+static int minifs_read(
+    const char *path, 
+    char *buf, 
+    size_t size, 
+    off_t offset,
+    struct fuse_file_info *fi
+) {
     (void)path;
     return fs_read(&fs, fi->fh, buf, size, offset);
 }
@@ -175,7 +184,12 @@ static const struct fuse_operations minifs_ops = {
 
 // Called by fuse_opt_parse for every argument. The first one that isn't an option
 // is the disk image: keep it, and pass everything else to libfuse
-static int take_image(void *data, const char *arg, int key, struct fuse_args *outargs) {
+static int take_image(
+    void *data, 
+    const char *arg, 
+    int key, 
+    struct fuse_args *outargs
+) {
     (void)data;
     (void)outargs;
     if (key == FUSE_OPT_KEY_NONOPT && image == NULL) {
