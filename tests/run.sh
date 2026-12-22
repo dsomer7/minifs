@@ -1,32 +1,43 @@
 #!/usr/bin/env bash
-# Mount minifs, use it like any other filesystem, check the results, unmount.
+# Format an image, mount it, use it like any other filesystem, check the
+# results; then unmount, mount again, and check that everything is still there.
 set -u
 
+MINIFS=$PWD/build/minifs # a full path: the script won't stay in this directory
 MNT=$(mktemp -d)
 IMG=$(mktemp)
 LOG=$(mktemp)
+PID=
 ./build/mkfs.minifs "$IMG" 64M > /dev/null
-./build/minifs "$IMG" -f "$MNT" 2> "$LOG" &
-PID=$!
 
-cleanup() {
+# Mount in the background, and wait until the mount appears.
+mount_fs() {
+    "$MINIFS" "$IMG" -f "$MNT" 2>> "$LOG" &
+    PID=$!
+    for _ in $(seq 50); do
+        mountpoint -q "$MNT" && return
+        sleep 0.1
+    done
+    echo "minifs did not mount:"
+    cat "$LOG"
+    exit 1
+}
+
+# Leave the mount, unmount, and wait until minifs has exited.
+unmount_fs() {
     cd /
     fusermount3 -u "$MNT" 2> /dev/null
     wait "$PID"
+}
+
+cleanup() {
+    unmount_fs
     rmdir "$MNT"
     rm -f "$IMG" "$LOG"
 }
 trap cleanup EXIT
 
-for _ in $(seq 50); do
-    mountpoint -q "$MNT" && break
-    sleep 0.1
-done
-if ! mountpoint -q "$MNT"; then
-    echo "minifs did not mount:"
-    cat "$LOG"
-    exit 1
-fi
+mount_fs
 
 passed=0
 failed=0
@@ -110,6 +121,30 @@ rm a.txt big.txt c.txt
 expect "inodes freed" "$(stat -f -c %d .)" "4094"
 # 131 blocks of metadata, and the root keeps its block of empty slots.
 expect "space freed" "$(stat -f -c %f .)" "16252"
+
+# --- everything survives a remount
+mkdir -p keep/sub
+seq 10000 > keep/sub/data.txt
+touch -d "2021-06-01 00:00:00 UTC" keep/sub/data.txt
+free_before=$(stat -f -c '%f %d' .)
+unmount_fs
+state() { od -An -t u4 -j 44 -N 4 "$IMG" | tr -d ' '; }
+expect "clean after unmount" "$(state)" "1"
+mount_fs
+cd "$MNT"
+expect "mounted state" "$(state)" "2"
+expect "no warning" "$(grep -c 'not unmounted cleanly' "$LOG")" "0"
+expect "tree survives" "$(find . | sort | tr '\n' ' ')" \
+    ". ./keep ./keep/sub ./keep/sub/data.txt "
+expect "data survives" "$(md5sum < keep/sub/data.txt)" "$(seq 10000 | md5sum)"
+expect "times survive" "$(stat -c %Y keep/sub/data.txt)" "1622505600"
+expect "links survive" "$(stat -c %h keep)" "3"
+expect "free counts survive" "$(stat -f -c '%f %d' .)" "$free_before"
+
+# --- a failed mount leaves the image as it was
+unmount_fs
+expect_error "mount on a missing directory" "bad mount point" "$MINIFS" "$IMG" -f "$MNT/nope"
+expect "still clean after a failed mount" "$(state)" "1"
 
 echo "$passed passed, $failed failed"
 [ "$failed" -eq 0 ]

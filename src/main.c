@@ -15,6 +15,12 @@ static void *minifs_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
 {
     (void)conn;
     cfg->use_ino = 1; // report our inode numbers, not libfuse's own
+    // FUSE calls this only after a successful mount
+    int ret = fs_mark_mounted(&fs);
+    if (ret < 0) {
+        fprintf(stderr, "%s: %s\n", image, strerror(-ret));
+        fuse_exit(fuse_get_context()->fuse);
+    }
     return NULL;
 }
 
@@ -158,6 +164,18 @@ static int minifs_statfs(const char *path, struct statvfs *sv) {
 }
 
 
+static int minifs_fsync(
+    const char *path,
+    int datasync,
+    struct fuse_file_info *fi
+) {
+    (void)path;
+    (void)datasync;
+    (void)fi;
+    return disk_flush(&disk);
+}
+
+
 static void minifs_destroy(void *private_data) {
     (void)private_data;
     fs_destroy(&fs);
@@ -178,6 +196,7 @@ static const struct fuse_operations minifs_ops = {
     .unlink   = minifs_unlink,
     .rmdir    = minifs_rmdir,
     .statfs   = minifs_statfs,
+    .fsync    = minifs_fsync,
     .destroy  = minifs_destroy,
 };
 
@@ -216,8 +235,14 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "%s: %s\n", image, strerror(-ret));
         return 1;
     }
+    if (fs.unclean)
+        fprintf(stderr, "%s: was not unmounted cleanly; "
+                        "free counts may be wrong\n", image);
     ret = fuse_main(args.argc, args.argv, &minifs_ops, NULL);
     fuse_opt_free_args(&args);
     disk_close(&disk);
+    fprintf(stderr, "minifs: %llu block reads, %llu block writes, "
+                    "%llu cache hits\n", (unsigned long long)disk.reads,
+            (unsigned long long)disk.writes, (unsigned long long)disk.hits);
     return ret;
 }

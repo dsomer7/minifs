@@ -17,12 +17,14 @@
 
 // ---------- The on-disk format ----------
 #define FS_MAGIC                0x53464E4D  // the bytes 4D 4E 46 53: "MNFS"
-#define FS_VERSION              1
+#define FS_VERSION              2
 #define FS_INODE_SIZE           128
 #define FS_INODES_PER_BLOCK     (FS_BLOCK_SIZE / FS_INODE_SIZE)
 #define FS_BITS_PER_BLOCK       (FS_BLOCK_SIZE * 8)
 #define FS_DIRENT_SIZE          64
 #define FS_DIRENTS_PER_BLOCK    (FS_BLOCK_SIZE / FS_DIRENT_SIZE)
+#define FS_CLEAN                1   // superblock states
+#define FS_MOUNTED              2
 
 
 // Block 0 of the image. Every number is stored little-endian.
@@ -36,6 +38,9 @@ struct fs_super {
     uint32_t block_bitmap;
     uint32_t inode_table;
     uint32_t data_start;
+    uint32_t free_blocks;    // kept up to date while mounted
+    uint32_t free_inodes;
+    uint32_t state;          // FS_CLEAN or FS_MOUNTED
 };
 
 // A time, as stored on disk: struct timespec with fixed-width fields
@@ -68,12 +73,14 @@ _Static_assert(sizeof(struct fs_dirent) == FS_DIRENT_SIZE, "a directory entry mu
 // ---------- In memory ----------
 struct fs {
     struct disk *disk;
-    struct fs_super sb;     // a copy of the superblock
+    struct fs_super sb;     // the superblock, kept in memory while mounted
+    int unclean;            // 1 if the last mount didn't end with fs_destroy
 };
 
 // All functions that can fail return a negative errno, like FUSE wants
 int fs_format(struct disk *disk, struct fs_super *sb);
 int fs_mount(struct fs *fs, struct disk *disk);
+int fs_mark_mounted(struct fs *fs);
 void fs_destroy(struct fs *fs);
 int fs_statfs(struct fs *fs, struct statvfs *sv);
 int fs_lookup(struct fs *fs, const char *path);

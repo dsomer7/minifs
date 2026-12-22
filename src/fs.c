@@ -67,28 +67,6 @@ static int bitmap_alloc(
 }
 
 
-// How many of the first 'nbits' bits of the bitmap are 0
-static int64_t bitmap_count_free(
-    struct disk *d, 
-    uint32_t start, 
-    uint32_t nbits
-) {
-    uint8_t block[FS_BLOCK_SIZE];
-    int64_t count = 0;
-    for (uint32_t n = 0; n < nbits; n++) {
-        uint32_t i = n % FS_BITS_PER_BLOCK;
-        if (i == 0) {
-            int ret = disk_read(d, start + n / FS_BITS_PER_BLOCK, block);
-            if (ret < 0)
-                return ret;
-        }
-        if (!(block[i / 8] & (1 << (i % 8))))
-            count++;
-    }
-    return count;
-}
-
-
 // ---------- Inodes and blocks ----------
 
 // Inode 'ino' is entry 'ino' of the inode table: in block inode_table + ino / 32,
@@ -146,11 +124,13 @@ static int alloc_inode(struct fs *fs, uint32_t mode) {
     int ino = bitmap_alloc(fs->disk, fs->sb.inode_bitmap, fs->sb.ninodes);
     if (ino < 0)
         return ino;
+    fs->sb.free_inodes--;
     struct inode in;
     init_inode(&in, mode);
     int ret = write_inode(fs, ino, &in);
     if (ret < 0) {
         bitmap_set(fs->disk, fs->sb.inode_bitmap, ino, 0);
+        fs->sb.free_inodes++;
         return ret;
     }
     return ino;
@@ -174,6 +154,7 @@ static void free_inode(struct fs *fs, uint32_t ino) {
     memset(&in, 0, sizeof(in));
     write_inode(fs, ino, &in);
     bitmap_set(fs->disk, fs->sb.inode_bitmap, ino, 0);
+    fs->sb.free_inodes++;
 }
 
 
@@ -183,6 +164,7 @@ static int alloc_block(struct fs *fs) {
     int b = bitmap_alloc(fs->disk, fs->sb.block_bitmap, fs->sb.nblocks);
     if (b < 0)
         return b;
+    fs->sb.free_blocks--;
     int ret = disk_write(fs->disk, b, zeros);
     return ret < 0 ? ret : b;
 }
@@ -192,10 +174,20 @@ static int alloc_block(struct fs *fs) {
 // lost space, but nothing breaks. So errors are ignored
 static void free_block(struct fs *fs, uint32_t b) {  
     bitmap_set(fs->disk, fs->sb.block_bitmap, b, 0);
+    fs->sb.free_blocks++;
 }
 
 
 static int dir_add(struct fs *fs, uint32_t dir, const char *name, uint32_t ino);
+
+
+// Write the in-memory copy of the superblock to block 0
+static int write_super(struct fs *fs) {
+    char block[FS_BLOCK_SIZE];
+    memset(block, 0, sizeof(block));
+    memcpy(block, &fs->sb, sizeof(fs->sb));
+    return disk_write(fs->disk, 0, block);
+}
 
 
 // Write an empty filesystem onto 'disk': plan the layout, zero the
@@ -220,6 +212,9 @@ int fs_format(struct disk *disk, struct fs_super *sb) {
     sb->data_start = sb->inode_table + ninodes / FS_INODES_PER_BLOCK;
     if (sb->data_start >= n)
         return -ENOSPC; // not even one data block
+    sb->free_blocks = n - sb->data_start;
+    sb->free_inodes = ninodes - 2;  // inodes 0 and 1 are taken
+    sb->state = FS_CLEAN;
     
     char block[FS_BLOCK_SIZE];
     memset(block, 0, sizeof(block));
@@ -248,11 +243,13 @@ int fs_format(struct disk *disk, struct fs_super *sb) {
         ret = dir_add(&fs, FS_ROOT_INO, ".", FS_ROOT_INO);
     if (ret == 0)
         ret = dir_add(&fs, FS_ROOT_INO, "..", FS_ROOT_INO);
-    if (ret < 0)
-        return ret;
-
-    memcpy(block, sb, sizeof(*sb)); // the superblock, last
-    return disk_write(disk, 0, block);
+    // Last, the superblock, now that the root's block has been counted
+    *sb = fs.sb;
+    if (ret == 0)
+        ret = write_super(&fs);
+    if (ret == 0)
+        ret = disk_flush(disk);
+    return ret;
 }
 
 
@@ -270,33 +267,43 @@ int fs_mount(struct fs *fs, struct disk *disk) {
         return -EINVAL;
 
     fs->disk = disk;
+    // Remember whether the last mount ended cleanly
+    fs->unclean = fs->sb.state != FS_CLEAN;
     return 0;
 }
 
 
-void fs_destroy(struct fs *fs) {
-    (void)fs;   // Nothing in memory to free anymore
+// Mark the image as mounted, on the disk itself, not just in the cache.
+// Only call this once the mount has succeeded
+int fs_mark_mounted(struct fs *fs) {
+    fs->sb.state = FS_MOUNTED;
+    int ret = write_super(fs);
+    return ret < 0 ? ret : disk_flush(fs->disk);
 }
 
 
-// Numbers for df, counted in the bitmaps.
-int fs_statfs(struct fs *fs, struct statvfs *sv) {
-    int64_t free_blocks = bitmap_count_free(fs->disk, fs->sb.block_bitmap, fs->sb.nblocks);
-    if (free_blocks < 0)
-        return free_blocks;
-    int64_t free_inodes = bitmap_count_free(fs->disk, fs->sb.inode_bitmap, fs->sb.ninodes);
-    if (free_inodes < 0)
-        return free_inodes;
+// The opposite of fs_mount: everything onto the disk, then mark the
+// image as cleanly unmounted
+void fs_destroy(struct fs *fs) {
+    if (disk_flush(fs->disk) < 0)
+        return; // leave the image marked as mounted: something went wrong
+    fs->sb.state = FS_CLEAN;
+    if (write_super(fs) == 0)
+        disk_flush(fs->disk);
+}
 
+
+// Numbers for df, straight from the superblock
+int fs_statfs(struct fs *fs, struct statvfs *sv) {
     memset(sv, 0, sizeof(*sv));
     sv->f_bsize = FS_BLOCK_SIZE;
     sv->f_frsize = FS_BLOCK_SIZE;
     sv->f_blocks = fs->sb.nblocks;
-    sv->f_bfree = free_blocks;
-    sv->f_bavail = free_blocks;
+    sv->f_bfree = fs->sb.free_blocks;
+    sv->f_bavail = fs->sb.free_blocks;
     sv->f_files = fs->sb.ninodes - FS_ROOT_INO;
-    sv->f_ffree = free_inodes;
-    sv->f_favail = free_inodes;
+    sv->f_ffree = fs->sb.free_inodes;
+    sv->f_favail = fs->sb.free_inodes;
     sv->f_namemax = FS_NAME_MAX;
     return 0;
 }
