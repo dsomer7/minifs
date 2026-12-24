@@ -193,6 +193,17 @@ mv t/sub t2
 expect "moving a directory keeps its mtime" "$(stat -c %.9Y t2/sub)" "$before"
 rm -r t t2 watch
 
+# --- fsync
+# on_disk TEXT: is TEXT anywhere in the image?
+on_disk() { grep -qaF "$1" "$IMG" && echo yes || echo no; }
+: > f
+sync f
+mkdir new-directory
+expect "changes stay in memory" "$(on_disk new-directory)" "no"
+sync new-directory
+expect "until an fsync, of a directory too" "$(on_disk new-directory)" "yes"
+rm -r f new-directory
+
 # --- errors
 expect_error "missing file" "No such file" cat nope
 expect_error "file as a directory" "Not a directory" cat a.txt/x
@@ -203,8 +214,8 @@ expect_error "create twice" "File exists" mkdir a.txt
 # --- deleting frees inodes and space
 rm a.txt big.txt
 expect "inodes freed" "$(stat -f -c %d .)" "4094"
-# 131 blocks of metadata, and the root keeps its block of empty slots.
-expect "space freed" "$(stat -f -c %f .)" "16252"
+# 387 blocks of metadata, and the root keeps its block of empty slots.
+expect "space freed" "$(stat -f -c %f .)" "15996"
 
 # --- everything survives a remount
 mkdir -p keep old/sub

@@ -20,12 +20,15 @@
 
 // ---------- The on-disk format ----------
 #define FS_MAGIC                0x53464E4D  // the bytes 4D 4E 46 53: "MNFS"
-#define FS_VERSION              3
+#define FS_VERSION              4
 #define FS_INODE_SIZE           128
 #define FS_INODES_PER_BLOCK     (FS_BLOCK_SIZE / FS_INODE_SIZE)
 #define FS_BITS_PER_BLOCK       (FS_BLOCK_SIZE * 8)
 #define FS_DIRENT_SIZE          64
 #define FS_DIRENTS_PER_BLOCK    (FS_BLOCK_SIZE / FS_DIRENT_SIZE)
+#define FS_MIN_JOURNAL          64      // blocks
+#define FS_MAX_JOURNAL          (DISK_MAX_CHANGES + 2)
+#define FS_MAX_OP               48      // no operation changes more blocks than this, plus the block bitmap
 #define FS_CLEAN                1   // superblock states
 #define FS_MOUNTED              2
 
@@ -44,6 +47,7 @@ struct fs_super {
     uint32_t free_blocks;    // kept up to date while mounted
     uint32_t free_inodes;
     uint32_t state;          // FS_CLEAN or FS_MOUNTED
+    uint32_t journal;        // the first block of the journal. It ends at data_start
 };
 
 // A time, as stored on disk: struct timespec with fixed-width fields
@@ -100,6 +104,7 @@ int fs_read_super(struct disk *disk, struct fs_super *sb);
 int fs_mount(struct fs *fs, struct disk *disk);
 int fs_mark_mounted(struct fs *fs);
 int fs_sync(struct fs *fs);
+int fs_end_op(struct fs *fs);
 void fs_destroy(struct fs *fs);
 int fs_statfs(struct fs *fs, struct statvfs *sv);
 int fs_lookup(struct fs *fs, const char *path);

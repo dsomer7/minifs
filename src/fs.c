@@ -210,7 +210,13 @@ static struct fs_super plan_layout(uint32_t n) {
         .block_bitmap = 2,
     };
     sb.inode_table = sb.block_bitmap + (n + FS_BITS_PER_BLOCK - 1) / FS_BITS_PER_BLOCK;
-    sb.data_start = sb.inode_table + ninodes / FS_INODES_PER_BLOCK;
+    sb.journal = sb.inode_table + ninodes / FS_INODES_PER_BLOCK;
+    uint32_t journal_blocks = n / 64;
+    if (journal_blocks < FS_MIN_JOURNAL)
+        journal_blocks = FS_MIN_JOURNAL;
+    if (journal_blocks > FS_MAX_JOURNAL)
+        journal_blocks = FS_MAX_JOURNAL;
+    sb.data_start = sb.journal + journal_blocks;
     return sb;
 }
 
@@ -222,6 +228,8 @@ int fs_format(struct disk *disk, struct fs_super *sb) {
     *sb = plan_layout(n);
     if (sb->data_start >= n)
         return -ENOSPC; // not even one data block
+    if (sb->inode_table - sb->block_bitmap > FS_MAX_JOURNAL / 2)
+        return -EFBIG;  // deleting a file could change more bitmap blocks than fit in the journal
     sb->free_blocks = n - sb->data_start;
     sb->free_inodes = sb->ninodes - 2;  // inodes 0 and 1 are taken
     sb->state = FS_CLEAN;
@@ -278,7 +286,7 @@ int fs_read_super(struct disk *disk, struct fs_super *sb) {
     // Everything up to data_start must be where mkfs would put it
     struct fs_super plan = plan_layout(sb->nblocks);
     if (memcmp(sb, &plan, offsetof(struct fs_super, free_blocks)) != 0
-        || sb->data_start >= sb->nblocks)
+        || sb->journal != plan.journal || sb->data_start >= sb->nblocks)
         return -EINVAL;
     return 0;
 }
@@ -295,14 +303,26 @@ int fs_mount(struct fs *fs, struct disk *disk) {
     fs->disk = disk;
     // Remember whether the last mount ended cleanly
     fs->unclean = fs->sb.state != FS_CLEAN;
-    return 0;
+    return disk_use_journal(disk, fs->sb.journal, fs->sb.data_start - fs->sb.journal);
 }
 
 
-// Put everything onto the disk, with free counts that match
+// Commit the running transaction, with free counts that match
 int fs_sync(struct fs *fs) {
+    if (fs->disk->nchanges == 0)
+        return 0;
     int ret = write_super(fs);
     return ret < 0 ? ret : disk_flush(fs->disk);
+}
+
+
+// An operation is complete. Only now, between two operations, may a transaction end.
+// If there might not be enough room for the next one, end it
+int fs_end_op(struct fs *fs) {
+    uint32_t largest = FS_MAX_OP + fs->sb.inode_table - fs->sb.block_bitmap;
+    if (fs->disk->nchanges + largest <= fs->disk->max_changes)
+        return 0;
+    return fs_sync(fs);
 }
 
 
@@ -310,27 +330,27 @@ int fs_sync(struct fs *fs) {
 // Only call this once the mount has succeeded
 int fs_mark_mounted(struct fs *fs) {
     fs->sb.state = FS_MOUNTED;
-    return fs_sync(fs);
+    int ret = write_super(fs);
+    return ret < 0 ? ret : fs_sync(fs);
 }
 
 
-// The opposite of fs_mount: everything onto the disk, then mark the
-// image as cleanly unmounted
+// The opposite of fs_mount: everything onto the disk, together with the clean flag
 void fs_destroy(struct fs *fs) {
     // Files still open: nobody will release them now. Free the ones without a name
     for (uint32_t ino = 0; ino < fs->sb.ninodes; ino++) {
         if (fs->open_count[ino] > 0) {
             fs->open_count[ino] = 1;
             fs_release(fs, ino);
+            fs_end_op(fs);
         }
     }
     free(fs->open_count);
     fs->open_count = NULL;
-    if (disk_flush(fs->disk) < 0)
-        return; // leave the image marked as mounted: something went wrong
+
     fs->sb.state = FS_CLEAN;
     if (write_super(fs) == 0)
-        disk_flush(fs->disk);
+        fs_sync(fs);
 }
 
 

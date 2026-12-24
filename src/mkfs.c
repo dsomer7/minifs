@@ -58,7 +58,8 @@ int main(int argc, char *argv[]) {
     region("superblock", 0, sb.inode_bitmap);
     region("inode bitmap", sb.inode_bitmap, sb.block_bitmap);
     region("block bitmap", sb.block_bitmap, sb.inode_table);
-    region("inode table", sb.inode_table, sb.data_start);
+    region("inode table", sb.inode_table, sb.journal);
+    region("journal", sb.journal, sb.data_start);
     region("data", sb.data_start, sb.nblocks);
     return 0;
 }

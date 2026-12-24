@@ -11,9 +11,13 @@
 
 static int cache_init(struct disk *d) {
     d->cache = calloc(DISK_CACHE_BLOCKS, sizeof(struct cache_entry));
+    d->changes = calloc(DISK_MAX_CHANGES, sizeof(struct change));
+    d->nchanges = 0;
+    d->max_changes = DISK_MAX_CHANGES;
+    d->journal_start = d->journal_blocks = d->sequence = 0;
     d->reads = d->writes = d->hits = 0;
     d->on_write = NULL;
-    return d->cache == NULL ? -ENOMEM : 0;
+    return d->cache == NULL || d->changes == NULL ? -ENOMEM : 0;
 }
 
 
@@ -78,7 +82,9 @@ int disk_create(
 void disk_close(struct disk *d) {
     disk_flush(d);
     free(d->cache);
+    free(d->changes);
     d->cache = NULL;
+    d->changes = NULL;
     close(d->fd);
     d->fd = -1;
 }
@@ -125,21 +131,19 @@ static int raw_sync(struct disk *d) {
 }
 
 
-// If entry 'e' holds a changed block, write it to the image
-static int write_back(struct disk *d, struct cache_entry *e) {
-    if (e->valid && e->dirty) {
-        int ret = raw_write(d, e->blockno, e->data);
-        if (ret < 0)
-            return ret;
-        e->dirty = 0;
-    }
-    return 0;
-}
-
-
 // A block can only live in one entry of the cache: this one
 static struct cache_entry *slot(struct disk *d, uint32_t blockno) {
     return &d->cache[blockno % DISK_CACHE_BLOCKS];
+}
+
+
+// The changed version of a block, or NULL if it hasn't changed since the last disk_flush
+static struct change *find_change(struct disk *d, uint32_t blockno) {
+    for (uint32_t i = d->nchanges; i > 0; i--) {    // the newest first: they're used the most
+        if (d->changes[i - 1].blockno == blockno)
+            return &d->changes[i - 1];
+    }
+    return NULL;
 }
 
 
@@ -150,26 +154,29 @@ int disk_read(
 ) {
     if (blockno >= d->nblocks)
         return -EIO;
+    struct change *c = find_change(d, blockno);
+    if (c != NULL) {
+        d->hits++;
+        memcpy(buf, c->data, FS_BLOCK_SIZE);
+        return 0;
+    }
     struct cache_entry *e = slot(d, blockno);
     if (e->valid && e->blockno == blockno) {
         d->hits++;
     } else {
-        int ret = write_back(d, e); // save the block that was there
-        if (ret < 0)
-            return ret;
         e->valid = 0;
-        ret = raw_read(d, blockno, e->data);
+        int ret = raw_read(d, blockno, e->data);
         if (ret < 0)
             return ret;
         e->blockno = blockno;
         e->valid = 1;
-        e->dirty = 0;
     }
     memcpy(buf, e->data, FS_BLOCK_SIZE);
     return 0;
 }
 
 
+// Add a block to the running transaction. Nothing reaches the image before disk_flush
 int disk_write(
     struct disk *d,
     uint32_t blockno,
@@ -177,28 +184,90 @@ int disk_write(
 ) {
     if (blockno >= d->nblocks)
         return -EIO;
-    struct cache_entry *e = slot(d, blockno);
-    if (e->valid && e->blockno == blockno) {
+    struct change *c = find_change(d, blockno);
+    if (c != NULL) {
         d->hits++;
     } else {
-        int ret = write_back(d, e); // save the block that was there
-        if (ret < 0)
-            return ret;
+        if (d->nchanges == d->max_changes) {
+            if (d->journal_blocks > 0)
+                return -ENOSPC;     // we're in the middle of an operation: this can't be split
+            int ret = disk_flush(d);
+            if (ret < 0)
+                return ret;
+        }
+        c = &d->changes[d->nchanges++];
+        c->blockno = blockno;
     }
-    memcpy(e->data, buf, FS_BLOCK_SIZE);
-    e->blockno = blockno;
-    e->valid = 1;
-    e->dirty = 1;   // reaches the image later, in write_back
+    memcpy(c->data, buf, FS_BLOCK_SIZE);
     return 0;
 }
 
 
-// Write every changed block to the image, and ask the kernel to put the image itself on the real disk
+// From now on, use the 'nblocks' blocks from 'start' as a journal
+int disk_use_journal(struct disk *d, uint32_t start, uint32_t nblocks) {
+    struct journal_block first;
+    int ret = disk_read(d, start, &first);
+    if (ret < 0)
+        return ret;
+    // Go on counting where the last mount stopped, so that a number is never used twice
+    d->sequence = first.magic == JOURNAL_DESCRIPTOR ? first.sequence + 1 : 1;
+    d->journal_start = start;
+    d->journal_blocks = nblocks;
+    if (d->max_changes > nblocks - 2)
+        d->max_changes = nblocks - 2;   // the descriptor and the commit block need room too
+    return 0;
+}
+
+
+// Write the running transaction to the journal. When this returns, it's safe
+static int write_journal(struct disk *d) {
+    struct journal_block jb = {
+        .magic = JOURNAL_DESCRIPTOR, .sequence = d->sequence, .count = d->nchanges
+    };
+    for (uint32_t i = 0; i < d->nchanges; i++)
+        jb.blocknos[i] = d->changes[i].blockno;
+
+    // 1. What we're going to do
+    int ret = raw_write(d, d->journal_start, &jb);
+    for (uint32_t i = 0; i < d->nchanges && ret == 0; i++)
+        ret = raw_write(d, d->journal_start + 1 + i, d->changes[i].data);
+    if (ret == 0)
+        ret = raw_sync(d);
+    if (ret < 0)
+        return ret;
+
+    // 2. One block that says that all of the above is there
+    jb = (struct journal_block){
+        .magic = JOURNAL_COMMIT, .sequence = d->sequence, .count = d->nchanges
+    };
+    ret = raw_write(d, d->journal_start + 1 + d->nchanges, &jb);
+    return ret < 0 ? ret : raw_sync(d);
+}
+
+
+// End the running transaction: put all its changes on the disk. With a journal, either all
+// of them survive a crash, or none
 int disk_flush(struct disk *d) {
-    for (int i = 0; i < DISK_CACHE_BLOCKS; i++) {
-        int ret = write_back(d, &d->cache[i]);
-        if (ret < 0)
-            return ret;
+    if (d->nchanges == 0)
+        return 0;
+    int ret = 0;
+    if (d->journal_blocks > 0)
+        ret = write_journal(d);
+
+    // 3. Now do it: every block goes where it belongs
+    for (uint32_t i = 0; i < d->nchanges && ret == 0; i++) {
+        struct change *c = &d->changes[i];
+        ret = raw_write(d, c->blockno, c->data);
+        struct cache_entry *e = slot(d, c->blockno);
+        e->blockno = c->blockno;
+        e->valid = 1;
+        memcpy(e->data, c->data, FS_BLOCK_SIZE);
     }
-    return raw_sync(d);
+    if (ret == 0)
+        ret = raw_sync(d);
+    if (ret < 0)
+        return ret;
+    d->nchanges = 0;
+    d->sequence++;
+    return 0;
 }

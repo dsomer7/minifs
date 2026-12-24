@@ -489,11 +489,15 @@ static void check(void) {
 // put the orphans into /lost+found, and mark the image as clean
 static void finish_repair(void) {
     struct fs fs;
-    int ret = fs_mount(&fs, &disk);
+    int ret = disk_flush(&disk);    // the repairs so far. From here on, there's a journal
+    if (ret == 0)
+        ret = fs_mount(&fs, &disk);
     if (ret < 0)
         die("can't finish", ret);
     for (uint32_t i = 0; i < norphans; i++) {
         ret = fs_adopt(&fs, orphans[i]);
+        if (ret == 0)
+            ret = fs_end_op(&fs);
         if (ret < 0)
             printf("inode %u: no new name: %s\n", orphans[i], strerror(-ret));
         else

@@ -5,15 +5,36 @@
 
 #define FS_BLOCK_SIZE       4096
 #define DISK_CACHE_BLOCKS   1024    // 4 MiB of cache
+#define DISK_MAX_CHANGES    1000    // blocks in one transaction
+#define JOURNAL_DESCRIPTOR  0x4C4E524A  // "JRNL"
+#define JOURNAL_COMMIT      0x454E4F44  // "DONE"
 
 
-// A copy of one block of the image, kept in memory
+// A copy of one block of the image, kept in memory. It's the same as on the disk
 struct cache_entry {
     uint32_t blockno;
     int valid;  // 1 if this entry holds a block at all
-    int dirty;  // 1 if changed since it was read
     char data[FS_BLOCK_SIZE];
 };
+
+
+// A changed block that isn't on the disk yet
+struct change {
+    uint32_t blockno;
+    char data[FS_BLOCK_SIZE];
+};
+
+
+// The first and the last block of a transaction in the journal. Between them are 'count'
+// blocks of data, and blocknos says where each of them belongs
+struct journal_block {
+    uint32_t magic;         // JOURNAL_DESCRIPTOR for the first, JOURNAL_COMMIT for the last
+    uint32_t sequence;      // the number of the transaction: the same in both
+    uint32_t count;
+    uint32_t blocknos[FS_BLOCK_SIZE / 4 - 3];   // only in the descriptor
+};
+_Static_assert(sizeof(struct journal_block) == FS_BLOCK_SIZE, "a journal block must fill a block");
+_Static_assert(DISK_MAX_CHANGES <= FS_BLOCK_SIZE / 4 - 3, "a descriptor must have room for all changes");
 
 
 // A disk image: a file that we only ever read and write in whole blocks
@@ -21,6 +42,12 @@ struct disk {
     int fd;
     uint32_t nblocks;  // the size of the image, in blocks
     struct cache_entry *cache;  // DISK_CACHE_BLOCKS entries
+    // The running transaction: everything that was changed since the last disk_flush
+    struct change *changes;
+    uint32_t nchanges, max_changes;
+    // Where the journal is. 0 blocks: there's none, and disk_flush writes in place right away
+    uint32_t journal_start, journal_blocks;
+    uint32_t sequence;          // the number of the running transaction
     uint64_t reads, writes, hits;   // counters, for the curious
     // If set, called for every block that's written to the image, and with NULL for every fsync
     void (*on_write)(uint32_t blockno, const void *data);
@@ -33,5 +60,6 @@ void disk_close(struct disk *d);
 int disk_read(struct disk *d, uint32_t blockno, void *buf);
 int disk_write(struct disk *d, uint32_t blockno, const void *buf);
 int disk_flush(struct disk *d);
+int disk_use_journal(struct disk *d, uint32_t start, uint32_t nblocks);
 
 #endif

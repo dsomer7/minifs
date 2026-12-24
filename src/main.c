@@ -16,7 +16,7 @@ static enum atime_mode atime = ATIME_RELATIVE;  // -o strictatime or -o noatime
 
 static void *minifs_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
 {
-    (void)conn;
+    conn->max_write = 128 * 1024;   // no bigger, so that a write always fits into a transaction
     cfg->use_ino = 1; // report our inode numbers, not libfuse's own
     cfg->attr_timeout = 0; // a file with two names: the kernel can't tell what's stale
     cfg->hard_remove = hard_remove;
@@ -28,6 +28,13 @@ static void *minifs_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
     }
     return NULL;
 }
+
+// Every operation that can change something ends here, whatever its result
+static int end_op(int ret) {
+    int err = fs_end_op(&fs);
+    return err < 0 && ret >= 0 ? err : ret;
+}
+
 
 // The inode an operation is about. An open file has its number in fi->fh, and
 // may have no path any more: then 'path' is NULL
@@ -73,7 +80,7 @@ static int minifs_readdir(
                 filler(buf, des[i].name, NULL, 0, 0);
         }
     }
-    return n < 0 ? n : fs_accessed(&fs, ino);
+    return end_op(n < 0 ? n : fs_accessed(&fs, ino));
 }
 
 
@@ -88,7 +95,7 @@ static int minifs_open(const char *path, struct fuse_file_info *fi
             return ret;
     }
     fi->fh = ino;
-    return fs_open(&fs, ino);
+    return end_op(fs_open(&fs, ino));
 }
 
 
@@ -96,7 +103,7 @@ static int minifs_open(const char *path, struct fuse_file_info *fi
 static int minifs_release(const char *path, struct fuse_file_info *fi) {
     (void)path;
     fs_release(&fs, fi->fh);
-    return 0;
+    return end_op(0);
 }
 
 
@@ -112,7 +119,7 @@ static int minifs_read(
     if (n < 0)
         return n;
     int ret = fs_accessed(&fs, fi->fh);
-    return ret < 0 ? ret : n;
+    return end_op(ret < 0 ? ret : n);
 }
 
 
@@ -132,7 +139,7 @@ static int minifs_create(
     if (ino < 0)
         return ino;
     fi->fh = ino;
-    return fs_open(&fs, ino);
+    return end_op(fs_open(&fs, ino));
 }
 
 
@@ -144,7 +151,7 @@ static int minifs_write(
     struct fuse_file_info *fi
 ) {
     (void)path;
-    return fs_write(&fs, fi->fh, buf, size, offset);
+    return end_op(fs_write(&fs, fi->fh, buf, size, offset));
 }
 
 
@@ -156,7 +163,7 @@ static int minifs_truncate(
     int ino = find_inode(path, fi);
     if (ino < 0)
         return ino;
-    return fs_truncate(&fs, ino, size);
+    return end_op(fs_truncate(&fs, ino, size));
 }
 
 
@@ -168,7 +175,7 @@ static int minifs_chmod(
     int ino = find_inode(path, fi);
     if (ino < 0)
         return ino;
-    return fs_chmod(&fs, ino, mode);
+    return end_op(fs_chmod(&fs, ino, mode));
 }
 
 
@@ -181,7 +188,7 @@ static int minifs_chown(
     int ino = find_inode(path, fi);
     if (ino < 0)
         return ino;
-    return fs_chown(&fs, ino, uid, gid);
+    return end_op(fs_chown(&fs, ino, uid, gid));
 }
 
 
@@ -193,23 +200,23 @@ static int minifs_utimens(
     int ino = find_inode(path, fi);
     if (ino < 0)
         return ino;
-    return fs_set_times(&fs, ino, tv);
+    return end_op(fs_set_times(&fs, ino, tv));
 }
 
 
 static int minifs_mkdir(const char *path, mode_t mode) {
     int ino = fs_create(&fs, path, S_IFDIR | (mode & 07777), caller());
-    return ino < 0 ? ino : 0;
+    return end_op(ino < 0 ? ino : 0);
 }
 
 
 static int minifs_link(const char *from, const char *to) {
-    return fs_link(&fs, from, to);
+    return end_op(fs_link(&fs, from, to));
 }
 
 
 static int minifs_symlink(const char *target, const char *path) {
-    return fs_symlink(&fs, target, path, caller());
+    return end_op(fs_symlink(&fs, target, path, caller()));
 }
 
 
@@ -218,22 +225,22 @@ static int minifs_readlink(const char *path, char *buf, size_t size) {
     if (ino < 0)
         return ino;
     int ret = fs_readlink(&fs, ino, buf, size);
-    return ret < 0 ? ret : fs_accessed(&fs, ino);
+    return end_op(ret < 0 ? ret : fs_accessed(&fs, ino));
 }
 
 
 static int minifs_unlink(const char *path) {
-    return fs_unlink(&fs, path);
+    return end_op(fs_unlink(&fs, path));
 }
 
 
 static int minifs_rmdir(const char *path) {
-    return fs_rmdir(&fs, path);
+    return end_op(fs_rmdir(&fs, path));
 }
 
 
 static int minifs_rename(const char *from, const char *to, unsigned int flags) {
-    return fs_rename(&fs, from, to, flags);
+    return end_op(fs_rename(&fs, from, to, flags));
 }
 
 
@@ -283,6 +290,7 @@ static const struct fuse_operations minifs_ops = {
     .rename   = minifs_rename,
     .statfs   = minifs_statfs,
     .fsync    = minifs_fsync,
+    .fsyncdir = minifs_fsync,
     .destroy  = minifs_destroy,
 };
 
