@@ -102,5 +102,6 @@ int fs_symlink(struct fs *fs, const char *target, const char *path);
 int fs_readlink(struct fs *fs, uint32_t ino, char *buf, size_t size);
 int fs_unlink(struct fs *fs, const char *path);
 int fs_rmdir(struct fs *fs, const char *path);
+int fs_rename(struct fs *fs, const char *from, const char *to, unsigned int flags);
 
 #endif

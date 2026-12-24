@@ -10,13 +10,14 @@
 static struct disk disk;
 static struct fs fs;
 static const char *image; // the disk image's path, from the command line
+static int hard_remove;   // -o hard_remove: don't let libfuse hide deleted files
 
 static void *minifs_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
 {
     (void)conn;
     cfg->use_ino = 1; // report our inode numbers, not libfuse's own
     cfg->attr_timeout = 0; // a file with two names: the kernel can't tell what's stale
-    cfg->hard_remove = 1; // send every unlink to us, even for a file that's open
+    cfg->hard_remove = hard_remove;
     // FUSE calls this only after a successful mount
     int ret = fs_mark_mounted(&fs);
     if (ret < 0) {
@@ -192,6 +193,11 @@ static int minifs_rmdir(const char *path) {
 }
 
 
+static int minifs_rename(const char *from, const char *to, unsigned int flags) {
+    return fs_rename(&fs, from, to, flags);
+}
+
+
 static int minifs_statfs(const char *path, struct statvfs *sv) {
     (void)path;
     return fs_statfs(&fs, sv);
@@ -233,18 +239,20 @@ static const struct fuse_operations minifs_ops = {
     .readlink = minifs_readlink,
     .unlink   = minifs_unlink,
     .rmdir    = minifs_rmdir,
+    .rename   = minifs_rename,
     .statfs   = minifs_statfs,
     .fsync    = minifs_fsync,
     .destroy  = minifs_destroy,
 };
 
 
-// Called by fuse_opt_parse for every argument. The first one that isn't an option
-// is the disk image: keep it, and pass everything else to libfuse
-static int take_image(
-    void *data, 
-    const char *arg, 
-    int key, 
+// Called by fuse_opt_parse for every argument. Keep what's for us: the disk image,
+// which is the first one that isn't an option, and our own options after -o.
+// Everything else goes to libfuse
+static int take_arg(
+    void *data,
+    const char *arg,
+    int key,
     struct fuse_args *outargs
 ) {
     (void)data;
@@ -253,13 +261,17 @@ static int take_image(
         image = arg;
         return 0;   // used it: libfuse won't see it
     }
+    if (key == FUSE_OPT_KEY_OPT && strcmp(arg, "hard_remove") == 0) {
+        hard_remove = 1;
+        return 0;
+    }
     return 1;
 }
 
 
 int main(int argc, char *argv[]) {
     struct fuse_args args = FUSE_ARGS_INIT(argc, argv);
-    fuse_opt_parse(&args, NULL, NULL, take_image);
+    fuse_opt_parse(&args, NULL, NULL, take_arg);
     fuse_opt_add_arg(&args, "-s");  // one thread
     if (image == NULL) {
         fprintf(stderr, "usage: %s IMAGE MOUNTPOINT [options]\n", argv[0]);

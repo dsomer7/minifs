@@ -10,9 +10,9 @@ LOG=$(mktemp)
 PID=
 ./build/mkfs.minifs "$IMG" 64M > /dev/null
 
-# Mount in the background, and wait until the mount appears.
+# Mount in the background, and wait until the mount appears. Arguments are passed on to minifs.
 mount_fs() {
-    "$MINIFS" "$IMG" -f "$MNT" 2>> "$LOG" &
+    "$MINIFS" "$IMG" -f "$MNT" "$@" 2>> "$LOG" &
     PID=$!
     for _ in $(seq 50); do
         mountpoint -q "$MNT" && return
@@ -150,20 +150,50 @@ ln -s ../second ld/soft
 expect "readlink" "$(readlink ld/soft)" "../second"
 expect "through a symbolic link" "$(cat ld/soft)" "$(cat second)"
 expect "size of a symbolic link" "$(stat -c '%F %s' ld/soft)" "symbolic link 9"
+rm second
+expect_error "a dangling link" "No such file" cat ld/soft
+rm -r ld
+
+# --- rename
+echo one > old
+ino=$(stat -c %i old)
+mv old new
+expect "same inode, new name" "$(ls -i old new 2> /dev/null)" "$ino new"
+free_before=$(stat -f -c '%f %d' .)
+echo two > other
+mv other new
+expect "the target is replaced" "$(cat new)" "two"
+expect "and its inode freed" "$(stat -f -c '%f %d' .)" "$free_before"
+mkdir -p from/box to
+echo three > from/box/x
+mv from/box to
+expect "a directory moves with its contents" "$(cat to/box/x)" "three"
+expect "links of both parents" "$(stat -c %h from to | tr '\n' ' ')" "2 3 "
+expect_error "into itself" "to a subdirectory of itself" mv to to/box
+expect_error "over a full directory" "Directory not empty" mv -T from to
+mv -T to from
+expect "over an empty directory" "$(cat from/box/x) $(stat -c %h from)" "three 3"
+mv --exchange -T new from/box
+expect "exchange" "$(cat from/box new/x)" "$(printf 'two\nthree')"
+expect "links after an exchange" "$(stat -c %h from) $(stat -c %h new)" "2 2"
+rm -r from new
 
 # --- deleting an open file
-free_before=$(stat -f -c '%f %d' .)
-exec 7< second
-rm second
-expect "the name is gone" "$(ls -A . | grep second)" ""
-expect_error "the link now dangles" "No such file" cat ld/soft
-expect "still using space" "$(stat -f -c '%f %d' .)" "$free_before"
-read -r line <&7 || line="read failed"
-expect "still readable" "$line" "one"
-exec 7<&- # close it
-expect "freed when closed" "$(stat -f -c '%f %d' .)" \
-    "$((${free_before% *} + 1)) $((${free_before#* } + 1))"
-rm -r ld
+# delete_open: an open file survives its deletion; its space comes back when it's closed.
+delete_open() {
+    echo one > file
+    free_before=$(stat -f -c '%f %d' .)
+    exec 7< file
+    rm file
+    expect "the name is gone" "$(ls)" "$1"
+    expect "still using space" "$(stat -f -c '%f %d' .)" "$free_before"
+    read -r line <&7 || line="read failed"
+    expect "still readable" "$line" "one"
+    exec 7<&- # close it
+    expect "freed when closed" "$(stat -f -c '%f %d' .)" \
+        "$((${free_before% *} + 1)) $((${free_before#* } + 1))"
+}
+delete_open "$(ls)"
 
 # --- errors
 expect_error "missing file" "No such file" cat nope
@@ -179,7 +209,9 @@ expect "inodes freed" "$(stat -f -c %d .)" "4094"
 expect "space freed" "$(stat -f -c %f .)" "16252"
 
 # --- everything survives a remount
-mkdir -p keep/sub
+mkdir -p keep old/sub
+mv old/sub keep # so sub's ".." had to change
+rmdir old
 seq 10000 > keep/sub/data.txt
 touch -d "2021-06-01 00:00:00 UTC" keep/sub/data.txt
 free_before=$(stat -f -c '%f %d' .)
@@ -206,6 +238,12 @@ expect "data survives" "$(md5sum < keep/sub/data.txt)" "$(seq 10000 | md5sum)"
 expect "times survive" "$(stat -c %Y keep/sub/data.txt)" "1622505600"
 expect "links survive" "$(stat -c %h keep)" "3"
 expect "free counts survive" "$(stat -f -c '%f %d' .)" "$free_before"
+
+# --- without libfuse's hidden files
+unmount_fs
+mount_fs -o hard_remove
+cd "$MNT"
+delete_open "$(ls)"
 
 # --- a failed mount leaves the image as it was
 unmount_fs

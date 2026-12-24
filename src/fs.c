@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <linux/fs.h>   // RENAME_NOREPLACE and RENAME_EXCHANGE
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -665,24 +666,54 @@ static int dir_add(
 }
 
 
-// Remove the entry 'name' from directory 'dir', leaving an unused slot
-static int dir_remove(
-    struct fs *fs, 
-    uint32_t dir, 
-    const char *name
+// Make the entry 'name' of directory 'dir' point to 'ino' instead. With 'ino' 0, remove it:
+// that leaves an unused slot
+static int dir_set(
+    struct fs *fs,
+    uint32_t dir,
+    const char *name,
+    uint32_t ino
 ) {
     struct fs_dirent des[FS_DIRENTS_PER_BLOCK];
     int n;
     for (off_t off = 0; (n = fs_read(fs, dir, des, FS_BLOCK_SIZE, off)) > 0; off += FS_BLOCK_SIZE) {
         for (int i = 0; i < FS_DIRENTS_PER_BLOCK; i++) {
             if (des[i].ino != 0 && strcmp(des[i].name, name) == 0) {
-                memset(&des[i], 0, sizeof(des[i]));
+                if (ino == 0)
+                    memset(&des[i], 0, sizeof(des[i]));
+                des[i].ino = ino;
                 int ret = fs_write(fs, dir, des, FS_BLOCK_SIZE, off);
                 return ret < 0 ? ret : 0;
             }
         }
     }
     return n < 0 ? n : -ENOENT;
+}
+
+
+static int dir_remove(struct fs *fs, uint32_t dir, const char *name) {
+    return dir_set(fs, dir, name, 0);
+}
+
+
+// Make the ".." of directory 'dir' point to 'parent'. It's always the second entry of the
+// first block. This doesn't change the directory's times: its contents are still the same
+static int set_dotdot(struct fs *fs, uint32_t dir, uint32_t parent) {
+    struct inode in;
+    int ret = read_inode(fs, dir, &in);
+    if (ret < 0)
+        return ret;
+    int b = get_block(fs, &in, 0, 0);
+    if (b <= 0)
+        return b < 0 ? b : -EIO;
+    struct fs_dirent des[FS_DIRENTS_PER_BLOCK];
+    ret = disk_read(fs->disk, b, des);
+    if (ret < 0)
+        return ret;
+    if (strcmp(des[1].name, "..") != 0)
+        return -EIO;
+    des[1].ino = parent;
+    return disk_write(fs->disk, b, des);
 }
 
 
@@ -950,6 +981,139 @@ int fs_rmdir(struct fs *fs, const char *path) {
         return ret;
     free_inode(fs, ino);
     return add_link(fs, dir, -1);    // it's ".." is gone
+}
+
+
+// 1 if directory 'dir' is directory 'ino' or lies anywhere below it, 0 if not.
+// Follows ".." up to the root
+static int is_inside(struct fs *fs, uint32_t dir, uint32_t ino) {
+    // On a damaged image the ".."s could go round in a circle: no path is longer than this
+    for (uint32_t i = 0; i < fs->sb.ninodes; i++) {
+        if (dir == ino)
+            return 1;
+        if (dir == FS_ROOT_INO)
+            return 0;
+        int parent = dir_find(fs, dir, "..");
+        if (parent < 0)
+            return parent;
+        dir = parent;
+    }
+    return -EIO;
+}
+
+
+// Directory 'ino' has moved from directory 'from' to directory 'to'
+static int change_parent(
+    struct fs *fs,
+    uint32_t ino,
+    uint32_t from,
+    uint32_t to
+) {
+    if (from == to)
+        return 0;
+    int ret = set_dotdot(fs, ino, to);
+    if (ret == 0)
+        ret = add_link(fs, to, 1);
+    if (ret == 0)
+        ret = add_link(fs, from, -1);
+    return ret;
+}
+
+
+// Check whether 'ino' may replace 'target', which has the name it wants
+static int check_replace(
+    struct fs *fs,
+    int is_dir,
+    uint32_t target,
+    int target_is_dir
+) {
+    if (is_dir && !target_is_dir)
+        return -ENOTDIR;
+    if (!is_dir && target_is_dir)
+        return -EISDIR;
+    if (target_is_dir) {
+        int ret = dir_is_empty(fs, target);
+        if (ret <= 0)
+            return ret < 0 ? ret : -ENOTEMPTY;
+    }
+    return 0;
+}
+
+
+// Give the file or directory at 'from' the name 'to', replacing what's there.
+// 'flags' can be RENAME_NOREPLACE (fail instead) or RENAME_EXCHANGE (swap the two)
+int fs_rename(
+    struct fs *fs,
+    const char *from,
+    const char *to,
+    unsigned int flags
+) {
+    if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE))
+        return -EINVAL;
+    int exchange = (flags & RENAME_EXCHANGE) != 0;
+
+    char old_name[FS_NAME_MAX + 1], new_name[FS_NAME_MAX + 1];
+    int old_dir = lookup_parent(fs, from, old_name);
+    if (old_dir < 0)
+        return old_dir;
+    int new_dir = lookup_parent(fs, to, new_name);
+    if (new_dir < 0)
+        return new_dir;
+
+    int ino = dir_find(fs, old_dir, old_name);
+    if (ino < 0)
+        return ino;
+    int target = dir_find(fs, new_dir, new_name);
+    if (target == -ENOENT && !exchange)
+        target = 0;     // nothing has the new name
+    if (target < 0)
+        return target;
+    if (target != 0 && (flags & RENAME_NOREPLACE))
+        return -EEXIST;
+    if (target == ino)
+        return 0;       // two names of the same file: nothing to do, says POSIX
+
+    struct inode in, target_in = {0};
+    int ret = read_inode(fs, ino, &in);
+    if (ret == 0 && target != 0)
+        ret = read_inode(fs, target, &target_in);
+    if (ret < 0)
+        return ret;
+    int is_dir = S_ISDIR(in.mode);
+    int target_is_dir = S_ISDIR(target_in.mode);
+
+    // A directory can't go inside itself: nothing would lead to it any more
+    ret = is_dir ? is_inside(fs, new_dir, ino) : 0;
+    if (ret == 0 && exchange && target_is_dir)
+        ret = is_inside(fs, old_dir, target);
+    if (ret != 0)
+        return ret < 0 ? ret : -EINVAL;
+    if (target != 0 && !exchange) {
+        ret = check_replace(fs, is_dir, target, target_is_dir);
+        if (ret < 0)
+            return ret;
+    }
+
+    // Everything is checked: now change things. The new name comes first,
+    // so that there's no moment when the file has no name at all
+    if (target != 0)
+        ret = dir_set(fs, new_dir, new_name, ino);
+    else
+        ret = dir_add(fs, new_dir, new_name, ino);
+    if (ret == 0)
+        ret = dir_set(fs, old_dir, old_name, exchange ? target : 0);
+    if (ret == 0 && is_dir)
+        ret = change_parent(fs, ino, old_dir, new_dir);
+    if (ret < 0 || target == 0)
+        return ret;
+
+    // What happens to the thing that had the new name?
+    if (exchange)
+        return target_is_dir ? change_parent(fs, target, new_dir, old_dir) : 0;
+    if (!target_is_dir)
+        return drop_link(fs, target);
+    free_inode(fs, target);
+    return add_link(fs, new_dir, -1);   // its ".." is gone
 }
 
 
