@@ -135,6 +135,36 @@ expect "a failed write takes nothing" "$(stat -c %b one.bin) $(stat -f -c %f .)"
 rm zeros.bin huge.txt hole.bin full.bin one.bin
 expect "pointer blocks freed" "$(stat -f -c %f .)" "$free_before"
 
+# --- links
+echo one > orig
+ln orig second
+expect "two names, one inode" "$(stat -c '%i %h' orig)" "$(stat -c '%i' second) 2"
+echo two >> second
+expect "one file through both names" "$(cat orig)" "$(printf 'one\ntwo')"
+rm orig
+expect "one name left" "$(stat -c %h second) $(head -1 second)" "1 one"
+mkdir ld
+expect_error "hard link to a directory" "Operation not permitted" link ld ld2
+expect_error "link to a name that exists" "File exists" link second ld
+ln -s ../second ld/soft
+expect "readlink" "$(readlink ld/soft)" "../second"
+expect "through a symbolic link" "$(cat ld/soft)" "$(cat second)"
+expect "size of a symbolic link" "$(stat -c '%F %s' ld/soft)" "symbolic link 9"
+
+# --- deleting an open file
+free_before=$(stat -f -c '%f %d' .)
+exec 7< second
+rm second
+expect "the name is gone" "$(ls -A . | grep second)" ""
+expect_error "the link now dangles" "No such file" cat ld/soft
+expect "still using space" "$(stat -f -c '%f %d' .)" "$free_before"
+read -r line <&7 || line="read failed"
+expect "still readable" "$line" "one"
+exec 7<&- # close it
+expect "freed when closed" "$(stat -f -c '%f %d' .)" \
+    "$((${free_before% *} + 1)) $((${free_before#* } + 1))"
+rm -r ld
+
 # --- errors
 expect_error "missing file" "No such file" cat nope
 expect_error "file as a directory" "Not a directory" cat a.txt/x

@@ -11,6 +11,7 @@
 
 #define FS_ROOT_INO      1
 #define FS_NAME_MAX      59
+#define FS_LINK_MAX      65535   // what a uint16_t can count
 #define FS_NDIRECT       12
 #define FS_PTRS_PER_BLOCK (FS_BLOCK_SIZE / 4)   // 1024 block numbers in a pointer block
 #define FS_MAX_BLOCKS    (FS_NDIRECT + FS_PTRS_PER_BLOCK + FS_PTRS_PER_BLOCK * FS_PTRS_PER_BLOCK)
@@ -78,6 +79,7 @@ struct fs {
     struct disk *disk;
     struct fs_super sb;     // the superblock, kept in memory while mounted
     int unclean;            // 1 if the last mount didn't end with fs_destroy
+    uint32_t *open_count;   // for every inode, how many times it's open right now
 };
 
 // All functions that can fail return a negative errno, like FUSE wants
@@ -87,12 +89,17 @@ int fs_mark_mounted(struct fs *fs);
 void fs_destroy(struct fs *fs);
 int fs_statfs(struct fs *fs, struct statvfs *sv);
 int fs_lookup(struct fs *fs, const char *path);
+int fs_open(struct fs *fs, uint32_t ino);
+void fs_release(struct fs *fs, uint32_t ino);
 int fs_stat(struct fs * fs, uint32_t ino, struct stat *st);
 int fs_read(struct fs * fs, uint32_t ino, void *buf, size_t size, off_t offset);
 int fs_write(struct fs *fs, uint32_t ino, const void *buf, size_t size, off_t offset);
 int fs_truncate(struct fs *fs, uint32_t ino, uint64_t size);
 int fs_set_times(struct fs *fs, uint32_t ino, const struct timespec tv[2]);
 int fs_create(struct fs *fs, const char *path, uint32_t mode);
+int fs_link(struct fs *fs, const char *from, const char *to);
+int fs_symlink(struct fs *fs, const char *target, const char *path);
+int fs_readlink(struct fs *fs, uint32_t ino, char *buf, size_t size);
 int fs_unlink(struct fs *fs, const char *path);
 int fs_rmdir(struct fs *fs, const char *path);
 

@@ -266,6 +266,9 @@ int fs_mount(struct fs *fs, struct disk *disk) {
         || fs->sb.nblocks > disk->nblocks)
         return -EINVAL;
 
+    fs->open_count = calloc(fs->sb.ninodes, sizeof(*fs->open_count));
+    if (fs->open_count == NULL)
+        return -ENOMEM;
     fs->disk = disk;
     // Remember whether the last mount ended cleanly
     fs->unclean = fs->sb.state != FS_CLEAN;
@@ -285,6 +288,15 @@ int fs_mark_mounted(struct fs *fs) {
 // The opposite of fs_mount: everything onto the disk, then mark the
 // image as cleanly unmounted
 void fs_destroy(struct fs *fs) {
+    // Files still open: nobody will release them now. Free the ones without a name
+    for (uint32_t ino = 0; ino < fs->sb.ninodes; ino++) {
+        if (fs->open_count[ino] > 0) {
+            fs->open_count[ino] = 1;
+            fs_release(fs, ino);
+        }
+    }
+    free(fs->open_count);
+    fs->open_count = NULL;
     if (disk_flush(fs->disk) < 0)
         return; // leave the image marked as mounted: something went wrong
     fs->sb.state = FS_CLEAN;
@@ -765,6 +777,39 @@ static int add_link(
 }
 
 
+// Take one name away from inode 'ino'. Without a name, and with nobody who has it open, it's freed
+static int drop_link(struct fs *fs, uint32_t ino) {
+    struct inode in;
+    int ret = read_inode(fs, ino, &in);
+    if (ret < 0)
+        return ret;
+    if (in.nlink == 1 && fs->open_count[ino] == 0) {
+        free_inode(fs, ino);
+        return 0;
+    }
+    return add_link(fs, ino, -1);
+}
+
+
+// Somebody opened inode 'ino': keep it until they're done, even if it's deleted
+int fs_open(struct fs *fs, uint32_t ino) {
+    if (ino >= fs->sb.ninodes)
+        return -EIO;
+    fs->open_count[ino]++;
+    return 0;
+}
+
+
+// The opposite of fs_open. The last one out frees a file that has no name left.
+// Like free_inode, it ignores errors: the worst case is lost space
+void fs_release(struct fs *fs, uint32_t ino) {
+    fs->open_count[ino]--;
+    struct inode in;
+    if (fs->open_count[ino] == 0 && read_inode(fs, ino, &in) == 0 && in.nlink == 0)
+        free_inode(fs, ino);
+}
+
+
 // Create a new file or directory (depending on 'mode') at 'path'
 int fs_create(
     struct fs *fs, 
@@ -799,6 +844,65 @@ int fs_create(
 }
 
 
+// Give the file at 'from' a second name, 'to'
+int fs_link(struct fs *fs, const char *from, const char *to) {
+    int ino = fs_lookup(fs, from);
+    if (ino < 0)
+        return ino;
+    struct inode in;
+    int ret = read_inode(fs, ino, &in);
+    if (ret < 0)
+        return ret;
+    if (S_ISDIR(in.mode))
+        return -EPERM;  // a second way into a directory would make loops possible
+    if (in.nlink == FS_LINK_MAX)
+        return -EMLINK;
+
+    char name[FS_NAME_MAX + 1];
+    int dir = lookup_parent(fs, to, name);
+    if (dir < 0)
+        return dir;
+    if (dir_find(fs, dir, name) >= 0)
+        return -EEXIST;
+    ret = add_link(fs, ino, 1);
+    if (ret < 0)
+        return ret;
+    ret = dir_add(fs, dir, name, ino);
+    if (ret < 0)
+        add_link(fs, ino, -1);  // no room for the name
+    return ret;
+}
+
+
+// Create a symbolic link at 'path': a small file whose data is the path it points to
+int fs_symlink(struct fs *fs, const char *target, const char *path) {
+    int ino = fs_create(fs, path, S_IFLNK | 0777);
+    if (ino < 0)
+        return ino;
+    int ret = fs_write(fs, ino, target, strlen(target), 0);
+    if (ret < 0) {
+        fs_unlink(fs, path);
+        return ret;
+    }
+    return 0;
+}
+
+
+// Copy the path a symbolic link points to into 'buf', cut to 'size' - 1 bytes and a NUL
+int fs_readlink(
+    struct fs *fs,
+    uint32_t ino,
+    char *buf,
+    size_t size
+) {
+    int n = fs_read(fs, ino, buf, size - 1, 0);
+    if (n < 0)
+        return n;
+    buf[n] = '\0';
+    return 0;
+}
+
+
 int fs_unlink(struct fs *fs, const char *path) {
     char name[FS_NAME_MAX + 1];
     int dir = lookup_parent(fs, path, name);
@@ -817,11 +921,7 @@ int fs_unlink(struct fs *fs, const char *path) {
     ret = dir_remove(fs, dir, name);
     if (ret < 0)
         return ret;
-    if (in.nlink == 1) {
-        free_inode(fs, ino);
-        return 0;
-    }
-    return add_link(fs, ino, -1);
+    return drop_link(fs, ino);
 }
 
 

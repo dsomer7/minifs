@@ -15,6 +15,8 @@ static void *minifs_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
 {
     (void)conn;
     cfg->use_ino = 1; // report our inode numbers, not libfuse's own
+    cfg->attr_timeout = 0; // a file with two names: the kernel can't tell what's stale
+    cfg->hard_remove = 1; // send every unlink to us, even for a file that's open
     // FUSE calls this only after a successful mount
     int ret = fs_mark_mounted(&fs);
     if (ret < 0) {
@@ -24,13 +26,21 @@ static void *minifs_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
     return NULL;
 }
 
+// The inode an operation is about. An open file has its number in fi->fh, and
+// may have no path any more: then 'path' is NULL
+static int find_inode(const char *path, struct fuse_file_info *fi) {
+    if (fi != NULL)
+        return fi->fh;
+    return fs_lookup(&fs, path);
+}
+
+
 static int minifs_getattr(
     const char *path, 
     struct stat *st,
     struct fuse_file_info *fi
 ) {
-    (void)fi;
-    int ino = fs_lookup(&fs, path);
+    int ino = find_inode(path, fi);
     if (ino < 0)
         return ino;
     return fs_stat(&fs, ino, st);
@@ -75,6 +85,14 @@ static int minifs_open(const char *path, struct fuse_file_info *fi
             return ret;
     }
     fi->fh = ino;
+    return fs_open(&fs, ino);
+}
+
+
+// The last descriptor of an open file was closed
+static int minifs_release(const char *path, struct fuse_file_info *fi) {
+    (void)path;
+    fs_release(&fs, fi->fh);
     return 0;
 }
 
@@ -100,7 +118,7 @@ static int minifs_create(
     if (ino < 0)
         return ino;
     fi->fh = ino;
-    return 0;
+    return fs_open(&fs, ino);
 }
 
 
@@ -121,8 +139,7 @@ static int minifs_truncate(
     off_t size, 
     struct fuse_file_info *fi
 ) {
-    (void)fi;
-    int ino = fs_lookup(&fs, path);
+    int ino = find_inode(path, fi);
     if (ino < 0)
         return ino;
     return fs_truncate(&fs, ino, size);
@@ -134,8 +151,7 @@ static int minifs_utimens(
     const struct timespec tv[2], 
     struct fuse_file_info *fi
 ) {
-    (void)fi;
-    int ino = fs_lookup(&fs, path);
+    int ino = find_inode(path, fi);
     if (ino < 0)
         return ino;
     return fs_set_times(&fs, ino, tv);
@@ -145,6 +161,24 @@ static int minifs_utimens(
 static int minifs_mkdir(const char *path, mode_t mode) {
     int ino = fs_create(&fs, path, S_IFDIR | (mode & 0777));
     return ino < 0 ? ino : 0;
+}
+
+
+static int minifs_link(const char *from, const char *to) {
+    return fs_link(&fs, from, to);
+}
+
+
+static int minifs_symlink(const char *target, const char *path) {
+    return fs_symlink(&fs, target, path);
+}
+
+
+static int minifs_readlink(const char *path, char *buf, size_t size) {
+    int ino = fs_lookup(&fs, path);
+    if (ino < 0)
+        return ino;
+    return fs_readlink(&fs, ino, buf, size);
 }
 
 
@@ -187,12 +221,16 @@ static const struct fuse_operations minifs_ops = {
     .getattr  = minifs_getattr,
     .readdir  = minifs_readdir,
     .open     = minifs_open,
+    .release  = minifs_release,
     .read     = minifs_read,
     .create   = minifs_create,
     .write    = minifs_write,
     .truncate = minifs_truncate,
     .utimens  = minifs_utimens,
     .mkdir    = minifs_mkdir,
+    .link     = minifs_link,
+    .symlink  = minifs_symlink,
+    .readlink = minifs_readlink,
     .unlink   = minifs_unlink,
     .rmdir    = minifs_rmdir,
     .statfs   = minifs_statfs,
