@@ -96,6 +96,7 @@ struct owner {
 
 // All functions that can fail return a negative errno, like FUSE wants
 int fs_format(struct disk *disk, struct fs_super *sb);
+int fs_read_super(struct disk *disk, struct fs_super *sb);
 int fs_mount(struct fs *fs, struct disk *disk);
 int fs_mark_mounted(struct fs *fs);
 void fs_destroy(struct fs *fs);

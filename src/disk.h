@@ -25,7 +25,7 @@ struct disk {
 };
 
 // All functions that can fail return a negative errno
-int disk_open(struct disk *d, const char *path);
+int disk_open(struct disk *d, const char *path, int flags);
 int disk_create(struct disk *d, const char *path, uint32_t nblocks);
 void disk_close(struct disk *d);
 int disk_read(struct disk *d, uint32_t blockno, void *buf);

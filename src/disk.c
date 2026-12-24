@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -15,10 +16,25 @@ static int cache_init(struct disk *d) {
 }
 
 
-int disk_open(struct disk *d, const char *path) {
-    int fd = open(path, O_RDWR);
+// Only one program at a time may use an image. The lock goes away when the file is closed,
+// or when the program dies, however it dies
+static int lock(int fd) {
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0)
+        return 0;
+    return errno == EWOULDBLOCK ? -EBUSY : -errno;
+}
+
+
+// 'flags' is O_RDWR, or O_RDONLY for a program that only looks
+int disk_open(struct disk *d, const char *path, int flags) {
+    int fd = open(path, flags);
     if (fd < 0)
         return -errno;
+    int ret = lock(fd);
+    if (ret < 0) {
+        close(fd);
+        return ret;
+    }
 
     struct stat st;
     if (fstat(fd, &st) < 0) {
@@ -34,14 +50,20 @@ int disk_open(struct disk *d, const char *path) {
 
 // Create (or empty) the file at 'path' and make it 'nblocks' blocks long
 int disk_create(
-    struct disk *d, 
-    const char *path, 
+    struct disk *d,
+    const char *path,
     uint32_t nblocks
 ) {
-    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    int fd = open(path, O_RDWR | O_CREAT, 0644);
     if (fd < 0)
         return -errno;
-    if (ftruncate(fd, (off_t)nblocks * FS_BLOCK_SIZE) < 0) {
+    int ret = lock(fd);
+    if (ret < 0) {
+        close(fd);
+        return ret;
+    }
+    // Now that it's ours: empty it, then make it as long as it should be
+    if (ftruncate(fd, 0) < 0 || ftruncate(fd, (off_t)nblocks * FS_BLOCK_SIZE) < 0) {
         int err = errno;
         close(fd);
         return -err;

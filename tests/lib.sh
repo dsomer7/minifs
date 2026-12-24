@@ -1,6 +1,7 @@
 # What the test scripts share: making an image, mounting it, and comparing results.
 
 MINIFS=$PWD/build/minifs # a full path: the script won't stay in this directory
+FSCK=$PWD/build/fsck.minifs
 MNT=$(mktemp -d)
 IMG=$(mktemp)
 LOG=$(mktemp)
@@ -61,4 +62,17 @@ expect_error() {
         echo "FAIL: $what: $out"
         failed=$((failed + 1))
     fi
+}
+
+# number OFFSET: the 4-byte number at byte OFFSET of the image.
+number() { od -An -t u4 -j "$1" -N 4 "$IMG" | tr -d ' '; }
+
+# inode INO OFFSET: where byte OFFSET of inode INO is in the image.
+inode() { echo $((3 * 4096 + $1 * 128 + $2)); }
+
+# The image, unmounted, must pass fsck.
+healthy() {
+    local out
+    out=$("$FSCK" "$IMG")
+    expect "fsck" "$? $(grep -v 'no problems' <<< "$out")" "0 "
 }

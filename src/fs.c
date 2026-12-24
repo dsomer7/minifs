@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <linux/fs.h>   // RENAME_NOREPLACE and RENAME_EXCHANGE
+#include <stddef.h>     // offsetof
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -191,16 +192,14 @@ static int write_super(struct fs *fs) {
 }
 
 
-// Write an empty filesystem onto 'disk': plan the layout, zero the
-// bitmaps and the inode table, and write the superblock.
-int fs_format(struct disk *disk, struct fs_super *sb) {
-    uint32_t n = disk->nblocks;
+// Where everything goes on an image of 'n' blocks. It depends on nothing else
+static struct fs_super plan_layout(uint32_t n) {
     uint32_t ninodes = n / 4;   // one inode per 16 KiB, like ext4
     ninodes = (ninodes + FS_INODES_PER_BLOCK - 1) / FS_INODES_PER_BLOCK * FS_INODES_PER_BLOCK;
     if (ninodes > FS_BITS_PER_BLOCK)
         ninodes = FS_BITS_PER_BLOCK;    // what one bitmap block can track
 
-    *sb = (struct fs_super){
+    struct fs_super sb = {
         .magic = FS_MAGIC,
         .version = FS_VERSION,
         .block_size = FS_BLOCK_SIZE,
@@ -209,12 +208,21 @@ int fs_format(struct disk *disk, struct fs_super *sb) {
         .inode_bitmap = 1,
         .block_bitmap = 2,
     };
-    sb->inode_table = sb->block_bitmap + (n + FS_BITS_PER_BLOCK - 1) / FS_BITS_PER_BLOCK;
-    sb->data_start = sb->inode_table + ninodes / FS_INODES_PER_BLOCK;
+    sb.inode_table = sb.block_bitmap + (n + FS_BITS_PER_BLOCK - 1) / FS_BITS_PER_BLOCK;
+    sb.data_start = sb.inode_table + ninodes / FS_INODES_PER_BLOCK;
+    return sb;
+}
+
+
+// Write an empty filesystem onto 'disk': plan the layout, zero the
+// bitmaps and the inode table, and write the superblock.
+int fs_format(struct disk *disk, struct fs_super *sb) {
+    uint32_t n = disk->nblocks;
+    *sb = plan_layout(n);
     if (sb->data_start >= n)
         return -ENOSPC; // not even one data block
     sb->free_blocks = n - sb->data_start;
-    sb->free_inodes = ninodes - 2;  // inodes 0 and 1 are taken
+    sb->free_inodes = sb->ninodes - 2;  // inodes 0 and 1 are taken
     sb->state = FS_CLEAN;
     
     char block[FS_BLOCK_SIZE];
@@ -254,19 +262,32 @@ int fs_format(struct disk *disk, struct fs_super *sb) {
 }
 
 
-int fs_mount(struct fs *fs, struct disk *disk) {
+// Read the superblock, and check that it's one we can work with
+int fs_read_super(struct disk *disk, struct fs_super *sb) {
     char block[FS_BLOCK_SIZE];
     int ret = disk_read(disk, 0, block);
     if (ret < 0)
         return ret;
-    memset(fs, 0, sizeof(*fs));
-    memcpy(&fs->sb, block, sizeof(fs->sb));
-    if (fs->sb.magic != FS_MAGIC)
+    memcpy(sb, block, sizeof(*sb));
+    if (sb->magic != FS_MAGIC)
         return -EMEDIUMTYPE;
-    if (fs->sb.version != FS_VERSION || fs->sb.block_size != FS_BLOCK_SIZE
-        || fs->sb.nblocks > disk->nblocks)
+    if (sb->version != FS_VERSION || sb->block_size != FS_BLOCK_SIZE
+        || sb->nblocks > disk->nblocks)
         return -EINVAL;
+    // Everything up to data_start must be where mkfs would put it
+    struct fs_super plan = plan_layout(sb->nblocks);
+    if (memcmp(sb, &plan, offsetof(struct fs_super, free_blocks)) != 0
+        || sb->data_start >= sb->nblocks)
+        return -EINVAL;
+    return 0;
+}
 
+
+int fs_mount(struct fs *fs, struct disk *disk) {
+    memset(fs, 0, sizeof(*fs));
+    int ret = fs_read_super(disk, &fs->sb);
+    if (ret < 0)
+        return ret;
     fs->open_count = calloc(fs->sb.ninodes, sizeof(*fs->open_count));
     if (fs->open_count == NULL)
         return -ENOMEM;

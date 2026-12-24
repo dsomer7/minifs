@@ -216,19 +216,19 @@ free_before=$(stat -f -c '%f %d' .)
 keep_ino=$(stat -c %i keep)
 sub_ino=$(stat -c %i keep/sub)
 unmount_fs
-# number OFFSET: the 4-byte number at byte OFFSET of the image.
-number() { od -An -t u4 -j "$1" -N 4 "$IMG" | tr -d ' '; }
 state() { number 44; }
 # dotdot INO: where the ".." of directory INO points, read from the image.
 dotdot() {
-    local block=$(number $((3 * 4096 + $1 * 128 + 72))) # its direct[0]
+    local block=$(number $(inode "$1" 72)) # its direct[0]
     number $((block * 4096 + 64))
 }
 expect "clean after unmount" "$(state)" "1"
 expect "dot-dot on the disk" "$(dotdot "$sub_ino")" "$keep_ino"
+healthy
 mount_fs -o strictatime
 cd "$MNT"
 expect "mounted state" "$(state)" "2"
+expect_error "a mounted image is locked" "Device or resource busy" "$FSCK" "$IMG"
 expect "no warning" "$(grep -c 'not unmounted cleanly' "$LOG")" "0"
 expect "tree survives" "$(find . | sort | tr '\n' ' ')" \
     ". ./keep ./keep/sub ./keep/sub/data.txt "
@@ -251,6 +251,7 @@ expect "noatime" "$(changed f cat f)" ""
 unmount_fs
 expect_error "mount on a missing directory" "bad mount point" "$MINIFS" "$IMG" -f "$MNT/nope"
 expect "still clean after a failed mount" "$(state)" "1"
+healthy
 
 echo "$passed passed, $failed failed"
 [ "$failed" -eq 0 ]

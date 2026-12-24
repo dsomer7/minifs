@@ -1,6 +1,7 @@
 #define FUSE_USE_VERSION 31
 
 #include <errno.h>
+#include <fcntl.h>
 #include <fuse.h>
 #include <stdio.h>
 #include <string.h>
@@ -327,7 +328,7 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    int ret = disk_open(&disk, image);
+    int ret = disk_open(&disk, image, O_RDWR);
     if (ret == 0)
         ret = fs_mount(&fs, &disk);
     if (ret < 0) {
