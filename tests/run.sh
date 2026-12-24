@@ -127,9 +127,19 @@ mkdir -p keep/sub
 seq 10000 > keep/sub/data.txt
 touch -d "2021-06-01 00:00:00 UTC" keep/sub/data.txt
 free_before=$(stat -f -c '%f %d' .)
+keep_ino=$(stat -c %i keep)
+sub_ino=$(stat -c %i keep/sub)
 unmount_fs
-state() { od -An -t u4 -j 44 -N 4 "$IMG" | tr -d ' '; }
+# number OFFSET: the 4-byte number at byte OFFSET of the image.
+number() { od -An -t u4 -j "$1" -N 4 "$IMG" | tr -d ' '; }
+state() { number 44; }
+# dotdot INO: where the ".." of directory INO points, read from the image.
+dotdot() {
+    local block=$(number $((3 * 4096 + $1 * 128 + 72))) # its direct[0]
+    number $((block * 4096 + 64))
+}
 expect "clean after unmount" "$(state)" "1"
+expect "dot-dot on the disk" "$(dotdot "$sub_ino")" "$keep_ino"
 mount_fs
 cd "$MNT"
 expect "mounted state" "$(state)" "2"

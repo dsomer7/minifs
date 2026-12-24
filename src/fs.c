@@ -653,7 +653,7 @@ int fs_create(
     if (S_ISDIR(mode)) {    // a new directory starts with "." and ".."
         ret = dir_add(fs, ino, ".", ino);
         if (ret == 0)
-            ret = dir_add(fs, ino, "..", ino);
+            ret = dir_add(fs, ino, "..", dir);
     }
     if (ret == 0)
         ret = dir_add(fs, dir, name, ino);
