@@ -25,13 +25,16 @@ build/crash.o: tests/crash.c | build
 build:
 	mkdir -p build
 
-test: all
+test: all build/crashtest
 	./tests/run.sh
 	./tests/users.sh
 	./tests/fsck.sh
+	./build/crashtest
+	./build/crashtest -o
 
 crash: all build/crashtest
-	./build/crashtest
+	./build/crashtest -r
+	./build/crashtest -r -o
 
 clean:
 	rm -rf build

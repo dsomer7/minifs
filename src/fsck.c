@@ -69,7 +69,10 @@ static void write_super(void) {
 static void begin_repair(void) {
     sb.state = FS_MOUNTED;
     write_super();
-    int ret = disk_flush(&disk);
+    // What was in the journal is in place by now. It mustn't be put there again, on top of a repair
+    int ret = disk_clear_journal(&disk, sb.journal);
+    if (ret == 0)
+        ret = disk_flush(&disk);
     if (ret < 0)
         die("write error", ret);
 }
@@ -516,7 +519,8 @@ int main(int argc, char *argv[]) {
         return EXIT_USAGE;
     }
     image = argv[argc - 1];
-    int ret = disk_open(&disk, image, repair ? O_RDWR : O_RDONLY);
+    int readonly = !repair;
+    int ret = disk_open(&disk, image, readonly ? O_RDONLY : O_RDWR);
     if (ret < 0)
         die("can't open", ret);
     ret = fs_read_super(&disk, &sb);
@@ -524,9 +528,16 @@ int main(int argc, char *argv[]) {
         die("not a minifs image, or a damaged superblock", ret);
     orphans = allocate(sb.ninodes, sizeof(*orphans));
 
+    // Without -y, the blocks from the journal are only changed in memory. We check the image as
+    // it will be after the next mount
     int unclean = sb.state != FS_CLEAN;
+    int recovered = fs_recover(&disk, &sb);
+    if (recovered >= 0 && repair)
+        ret = disk_flush(&disk);
+    if (recovered < 0 || ret < 0)
+        die("can't recover", recovered < 0 ? recovered : ret);
     if (unclean)
-        printf("%s: was not unmounted cleanly\n", image);
+        printf("%s: was not unmounted cleanly, %d blocks in the journal\n", image, recovered);
     check();
     int repaired = 0;
     if (repair && (problems > 0 || unclean)) {
@@ -535,6 +546,8 @@ int main(int argc, char *argv[]) {
         repair = 0;
         check();    // again: is it really all right now?
     }
+    if (readonly)
+        disk.nchanges = 0;      // what came from the journal was only for us to look at
     disk_close(&disk);
     free(orphans);
 

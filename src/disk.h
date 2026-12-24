@@ -21,20 +21,20 @@ struct cache_entry {
 // A changed block that isn't on the disk yet
 struct change {
     uint32_t blockno;
+    int in_place;   // 1: don't put it in the journal, only make sure it's written before the commit
     char data[FS_BLOCK_SIZE];
 };
 
 
-// The first and the last block of a transaction in the journal. Between them are 'count'
-// blocks of data, and blocknos says where each of them belongs
 struct journal_block {
     uint32_t magic;         // JOURNAL_DESCRIPTOR for the first, JOURNAL_COMMIT for the last
     uint32_t sequence;      // the number of the transaction: the same in both
     uint32_t count;
-    uint32_t blocknos[FS_BLOCK_SIZE / 4 - 3];   // only in the descriptor
+    uint32_t checksum;      // of the descriptor and the data: only in the commit block
+    uint32_t blocknos[FS_BLOCK_SIZE / 4 - 4];   // only in the descriptor
 };
 _Static_assert(sizeof(struct journal_block) == FS_BLOCK_SIZE, "a journal block must fill a block");
-_Static_assert(DISK_MAX_CHANGES <= FS_BLOCK_SIZE / 4 - 3, "a descriptor must have room for all changes");
+_Static_assert(DISK_MAX_CHANGES <= FS_BLOCK_SIZE / 4 - 4, "a descriptor must have room for all changes");
 
 
 // A disk image: a file that we only ever read and write in whole blocks
@@ -59,7 +59,10 @@ int disk_create(struct disk *d, const char *path, uint32_t nblocks);
 void disk_close(struct disk *d);
 int disk_read(struct disk *d, uint32_t blockno, void *buf);
 int disk_write(struct disk *d, uint32_t blockno, const void *buf);
+int disk_write_in_place(struct disk *d, uint32_t blockno, const void *buf);
 int disk_flush(struct disk *d);
+int disk_recover(struct disk *d, uint32_t start, uint32_t nblocks);
+int disk_clear_journal(struct disk *d, uint32_t start);
 int disk_use_journal(struct disk *d, uint32_t start, uint32_t nblocks);
 
 #endif

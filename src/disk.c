@@ -8,6 +8,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#define FNV_START 2166136261u   // where every checksum starts
+
 
 static int cache_init(struct disk *d) {
     d->cache = calloc(DISK_CACHE_BLOCKS, sizeof(struct cache_entry));
@@ -177,10 +179,11 @@ int disk_read(
 
 
 // Add a block to the running transaction. Nothing reaches the image before disk_flush
-int disk_write(
+static int add_change(
     struct disk *d,
     uint32_t blockno,
-    const void *buf
+    const void *buf,
+    int in_place
 ) {
     if (blockno >= d->nblocks)
         return -EIO;
@@ -199,7 +202,81 @@ int disk_write(
         c->blockno = blockno;
     }
     memcpy(c->data, buf, FS_BLOCK_SIZE);
+    c->in_place = in_place;
     return 0;
+}
+
+
+int disk_write(struct disk *d, uint32_t blockno, const void *buf) {
+    return add_change(d, blockno, buf, 0);
+}
+
+
+// For the contents of files: not protected by the journal, but only written once
+int disk_write_in_place(struct disk *d, uint32_t blockno, const void *buf) {
+    return add_change(d, blockno, buf, 1);
+}
+
+
+// Add a block to a checksum. This is FNV-1a: simple, and good enough to notice an accident
+static uint32_t add_checksum(uint32_t sum, const void *block) {
+    const uint8_t *p = block;
+    for (int i = 0; i < FS_BLOCK_SIZE; i++)
+        sum = (sum ^ p[i]) * 16777619;
+    return sum;
+}
+
+
+// Look for a complete transaction in the journal, the 'nblocks' blocks from 'start'. If there's
+// one, take its blocks as changes: the caller decides whether to write them, with disk_flush.
+// Returns how many there are. Anything that doesn't fit together isn't an error, but a
+// transaction that never got as far as its commit block
+int disk_recover(struct disk *d, uint32_t start, uint32_t nblocks) {
+    struct journal_block first, last;
+    int ret = disk_read(d, start, &first);
+    if (ret < 0)
+        return ret;
+    if (first.magic != JOURNAL_DESCRIPTOR || first.count > DISK_MAX_CHANGES
+        || first.count > nblocks - 2)
+        return 0;
+    ret = disk_read(d, start + 1 + first.count, &last);
+    if (ret < 0)
+        return ret;
+    if (last.magic != JOURNAL_COMMIT || last.sequence != first.sequence
+        || last.count != first.count)
+        return 0;
+
+    // Are these the blocks that the commit block is about?
+    char block[FS_BLOCK_SIZE];
+    uint32_t sum = add_checksum(FNV_START, &first);
+    for (uint32_t i = 0; i < first.count; i++) {
+        ret = disk_read(d, start + 1 + i, block);
+        if (ret < 0)
+            return ret;
+        sum = add_checksum(sum, block);
+    }
+    if (sum != last.checksum)
+        return 0;
+
+    for (uint32_t i = 0; i < first.count; i++) {
+        ret = disk_read(d, start + 1 + i, block);
+        if (ret == 0)
+            ret = disk_write(d, first.blocknos[i], block);
+        if (ret < 0)
+            return ret;
+    }
+    return first.count;
+}
+
+
+// Forget the transaction in the journal, but not its number
+int disk_clear_journal(struct disk *d, uint32_t start) {
+    struct journal_block first;
+    int ret = disk_read(d, start, &first);
+    if (ret < 0 || first.magic != JOURNAL_DESCRIPTOR)
+        return ret;
+    first.count = 0;
+    return disk_write(d, start, &first);
 }
 
 
@@ -219,50 +296,68 @@ int disk_use_journal(struct disk *d, uint32_t start, uint32_t nblocks) {
 }
 
 
-// Write the running transaction to the journal. When this returns, it's safe
-static int write_journal(struct disk *d) {
-    struct journal_block jb = {
-        .magic = JOURNAL_DESCRIPTOR, .sequence = d->sequence, .count = d->nchanges
-    };
-    for (uint32_t i = 0; i < d->nchanges; i++)
-        jb.blocknos[i] = d->changes[i].blockno;
-
-    // 1. What we're going to do
-    int ret = raw_write(d, d->journal_start, &jb);
-    for (uint32_t i = 0; i < d->nchanges && ret == 0; i++)
-        ret = raw_write(d, d->journal_start + 1 + i, d->changes[i].data);
-    if (ret == 0)
-        ret = raw_sync(d);
-    if (ret < 0)
-        return ret;
-
-    // 2. One block that says that all of the above is there
-    jb = (struct journal_block){
-        .magic = JOURNAL_COMMIT, .sequence = d->sequence, .count = d->nchanges
-    };
-    ret = raw_write(d, d->journal_start + 1 + d->nchanges, &jb);
-    return ret < 0 ? ret : raw_sync(d);
-}
-
-
-// End the running transaction: put all its changes on the disk. With a journal, either all
-// of them survive a crash, or none
-int disk_flush(struct disk *d) {
-    if (d->nchanges == 0)
-        return 0;
+// Write one group of the running transaction's blocks to where they belong
+static int write_changes(struct disk *d, int in_place) {
     int ret = 0;
-    if (d->journal_blocks > 0)
-        ret = write_journal(d);
-
-    // 3. Now do it: every block goes where it belongs
     for (uint32_t i = 0; i < d->nchanges && ret == 0; i++) {
         struct change *c = &d->changes[i];
+        if (c->in_place != in_place)
+            continue;
         ret = raw_write(d, c->blockno, c->data);
         struct cache_entry *e = slot(d, c->blockno);
         e->blockno = c->blockno;
         e->valid = 1;
         memcpy(e->data, c->data, FS_BLOCK_SIZE);
     }
+    return ret;
+}
+
+
+// Write the running transaction to the journal. When this returns, it's safe
+static int write_journal(struct disk *d) {
+    struct journal_block jb = {.magic = JOURNAL_DESCRIPTOR, .sequence = d->sequence};
+    for (uint32_t i = 0; i < d->nchanges; i++) {
+        if (!d->changes[i].in_place)
+            jb.blocknos[jb.count++] = d->changes[i].blockno;
+    }
+
+    // 1. What we're going to do
+    uint32_t sum = add_checksum(FNV_START, &jb);
+    uint32_t next = d->journal_start;
+    int ret = raw_write(d, next++, &jb);
+    for (uint32_t i = 0; i < d->nchanges && ret == 0; i++) {
+        if (d->changes[i].in_place)
+            continue;
+        sum = add_checksum(sum, d->changes[i].data);
+        ret = raw_write(d, next++, d->changes[i].data);
+    }
+    if (ret == 0)
+        ret = raw_sync(d);
+    if (ret < 0)
+        return ret;
+
+    // 2. One block that says that all of the above is there
+    struct journal_block last = {
+        .magic = JOURNAL_COMMIT, .sequence = d->sequence, .count = jb.count, .checksum = sum
+    };
+    ret = raw_write(d, next, &last);
+    return ret < 0 ? ret : raw_sync(d);
+}
+
+
+// End the running transaction: put all its changes on the disk. With a journal, either all
+// of them survive a crash, or none. Except for the blocks written in place: those come first,
+// so the first fsync in write_journal is for them too
+int disk_flush(struct disk *d) {
+    if (d->nchanges == 0)
+        return 0;
+    int ret = write_changes(d, 1);
+    if (ret == 0 && d->journal_blocks > 0)
+        ret = write_journal(d);
+
+    // 3. Now do it: every block goes where it belongs
+    if (ret == 0)
+        ret = write_changes(d, 0);
     if (ret == 0)
         ret = raw_sync(d);
     if (ret < 0)

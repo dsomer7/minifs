@@ -175,9 +175,11 @@ static int alloc_block(struct fs *fs) {
 
 // If the bitmap can't be written, the block stays marked as used:
 // lost space, but nothing breaks. So errors are ignored
-static void free_block(struct fs *fs, uint32_t b) {  
+static void free_block(struct fs *fs, uint32_t b) {
     bitmap_set(fs->disk, fs->sb.block_bitmap, b, 0);
     fs->sb.free_blocks++;
+    if (b < fs->sb.nblocks)
+        fs->freed[b / 8] |= 1 << (b % 8);
 }
 
 
@@ -292,17 +294,37 @@ int fs_read_super(struct disk *disk, struct fs_super *sb) {
 }
 
 
+// If the last mount was interrupted, take what it had committed from the journal, as changes
+// that aren't on the disk yet. Returns how many blocks that is
+int fs_recover(struct disk *disk, struct fs_super *sb) {
+    if (sb->state == FS_CLEAN)
+        return 0;
+    int n = disk_recover(disk, sb->journal, sb->data_start - sb->journal);
+    if (n <= 0)
+        return n;
+    int ret = fs_read_super(disk, sb);  // the superblock is one of them
+    return ret < 0 ? ret : n;
+}
+
+
 int fs_mount(struct fs *fs, struct disk *disk) {
     memset(fs, 0, sizeof(*fs));
     int ret = fs_read_super(disk, &fs->sb);
     if (ret < 0)
         return ret;
-    fs->open_count = calloc(fs->sb.ninodes, sizeof(*fs->open_count));
-    if (fs->open_count == NULL)
-        return -ENOMEM;
-    fs->disk = disk;
     // Remember whether the last mount ended cleanly
     fs->unclean = fs->sb.state != FS_CLEAN;
+    fs->recovered = fs_recover(disk, &fs->sb);
+    if (fs->recovered < 0)
+        return fs->recovered;
+    ret = disk_flush(disk);
+    if (ret < 0)
+        return ret;
+    fs->open_count = calloc(fs->sb.ninodes, sizeof(*fs->open_count));
+    fs->freed = calloc(fs->sb.nblocks / 8 + 1, 1);
+    if (fs->open_count == NULL || fs->freed == NULL)
+        return -ENOMEM;
+    fs->disk = disk;
     return disk_use_journal(disk, fs->sb.journal, fs->sb.data_start - fs->sb.journal);
 }
 
@@ -312,7 +334,11 @@ int fs_sync(struct fs *fs) {
     if (fs->disk->nchanges == 0)
         return 0;
     int ret = write_super(fs);
-    return ret < 0 ? ret : disk_flush(fs->disk);
+    if (ret == 0)
+        ret = disk_flush(fs->disk);
+    if (ret == 0)
+        memset(fs->freed, 0, fs->sb.nblocks / 8 + 1);
+    return ret;
 }
 
 
@@ -351,6 +377,8 @@ void fs_destroy(struct fs *fs) {
     fs->sb.state = FS_CLEAN;
     if (write_super(fs) == 0)
         fs_sync(fs);
+    free(fs->freed);
+    fs->freed = NULL;
 }
 
 
@@ -601,6 +629,18 @@ int fs_accessed(struct fs *fs, uint32_t ino) {
 }
 
 
+// Write block 'b' of the contents of inode 'in'
+static int write_contents(struct fs *fs, const struct inode *in, uint32_t b, const void *block) {
+    if (!fs->ordered || !S_ISREG(in->mode) || b >= fs->sb.nblocks)
+        return disk_write(fs->disk, b, block);
+    // A block that was freed in this transaction still belongs to its old file, if we crash
+    // before the commit: it must not be touched until then
+    if (fs->freed[b / 8] >> (b % 8) & 1)
+        return disk_write(fs->disk, b, block);
+    return disk_write_in_place(fs->disk, b, block);
+}
+
+
 int fs_write(
     struct fs *fs,
     uint32_t ino,
@@ -629,7 +669,7 @@ int fs_write(
             ret = disk_read(fs->disk, b, block);
         if (ret == 0) {
             memcpy(block + start, (const char *)buf + done, n);
-            ret = disk_write(fs->disk, b, block);
+            ret = write_contents(fs, &in, b, block);
         }
         if (ret < 0)
             break;

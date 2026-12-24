@@ -20,7 +20,7 @@
 
 // ---------- The on-disk format ----------
 #define FS_MAGIC                0x53464E4D  // the bytes 4D 4E 46 53: "MNFS"
-#define FS_VERSION              4
+#define FS_VERSION              5
 #define FS_INODE_SIZE           128
 #define FS_INODES_PER_BLOCK     (FS_BLOCK_SIZE / FS_INODE_SIZE)
 #define FS_BITS_PER_BLOCK       (FS_BLOCK_SIZE * 8)
@@ -89,8 +89,11 @@ struct fs {
     struct disk *disk;
     struct fs_super sb;     // the superblock, kept in memory while mounted
     int unclean;            // 1 if the last mount didn't end with fs_destroy
+    int recovered;          // how many blocks came from the journal when mounting
     uint32_t *open_count;   // for every inode, how many times it's open right now
     enum atime_mode atime;
+    int ordered;            // 1: the contents of files don't go through the journal
+    uint8_t *freed;         // a bitmap: the blocks freed since the last commit
 };
 
 // Who is asking: the owner of anything they create
@@ -101,6 +104,7 @@ struct owner {
 // All functions that can fail return a negative errno, like FUSE wants
 int fs_format(struct disk *disk, struct fs_super *sb);
 int fs_read_super(struct disk *disk, struct fs_super *sb);
+int fs_recover(struct disk *disk, struct fs_super *sb);
 int fs_mount(struct fs *fs, struct disk *disk);
 int fs_mark_mounted(struct fs *fs);
 int fs_sync(struct fs *fs);

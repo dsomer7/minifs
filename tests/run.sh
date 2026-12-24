@@ -264,5 +264,32 @@ expect_error "mount on a missing directory" "bad mount point" "$MINIFS" "$IMG" -
 expect "still clean after a failed mount" "$(state)" "1"
 healthy
 
+# --- killed in the middle of work
+for options in noatime data=ordered; do
+    mount_fs -o "$options"
+    mkdir "$MNT/$options"
+    seq 10000 > "$MNT/$options/saved"
+    sync "$MNT/$options/saved"
+    # Create, overwrite, rename and delete files until minifs is gone
+    (
+        cd "$MNT/$options"
+        for i in $(seq 1000000); do
+            echo "$i" > "f$((i % 200))" && mv "f$((i % 200))" "g$((i % 70))" || break
+            [ $((i % 50)) -ne 0 ] || rm -f g*
+        done
+    ) 2> /dev/null &
+    worker=$!
+    sleep 0.5
+    kill -9 "$PID"
+    wait "$worker"
+    unmount_fs 2> /dev/null
+    expect "fsck after a kill" "$("$FSCK" "$IMG" | grep -c 'no problems')" "1"
+    mount_fs
+    expect "what was synced is there" "$(md5sum < "$MNT/$options/saved")" "$(seq 10000 | md5sum)"
+    unmount_fs
+    healthy
+done
+expect "both were recovered" "$(grep -c 'blocks recovered from the journal' "$LOG")" "2"
+
 echo "$passed passed, $failed failed"
 [ "$failed" -eq 0 ]

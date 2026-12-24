@@ -13,6 +13,7 @@ static struct fs fs;
 static const char *image; // the disk image's path, from the command line
 static int hard_remove;   // -o hard_remove: don't let libfuse hide deleted files
 static enum atime_mode atime = ATIME_RELATIVE;  // -o strictatime or -o noatime
+static int ordered;       // -o data=ordered: only metadata goes through the journal
 
 static void *minifs_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
 {
@@ -314,6 +315,10 @@ static int take_arg(
         hard_remove = 1;
         return 0;
     }
+    if (key == FUSE_OPT_KEY_OPT && strcmp(arg, "data=ordered") == 0) {
+        ordered = 1;
+        return 0;
+    }
     if (key == FUSE_OPT_KEY_OPT && strcmp(arg, "strictatime") == 0) {
         atime = ATIME_STRICT;
         return 0;
@@ -344,9 +349,10 @@ int main(int argc, char *argv[]) {
         return 1;
     }
     fs.atime = atime;
+    fs.ordered = ordered;
     if (fs.unclean)
         fprintf(stderr, "%s: was not unmounted cleanly; "
-                        "run fsck.minifs on it\n", image);
+                        "%d blocks recovered from the journal\n", image, fs.recovered);
     ret = fuse_main(args.argc, args.argv, &minifs_ops, NULL);
     fuse_opt_free_args(&args);
     disk_close(&disk);

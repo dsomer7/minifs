@@ -30,6 +30,7 @@ static struct { uint32_t blockno; char *data; } wlog[MAX_WRITES];
 static int nlog;
 
 static int reorder;     // -r: between two fsyncs, the disk may write in any order
+static int ordered;       // -o data=ordered: only metadata goes through the journal
 static int verbose;     // -v: show what's there when it's neither the old state nor the new one
 
 // How the crashes of one step ended
@@ -73,23 +74,32 @@ static void save_new(void)  { write_file("/c.tmp", 'e', 0, 2); }
 static void replace(void)   { check(fs_rename(&fs, "/c.tmp", "/c.txt", 0), "rename"); }
 static void big_file(void)  { write_file("/big", 'f', 0, 13); }
 static void cut(void)       { check(fs_truncate(&fs, fs_lookup(&fs, "/big"), 5000), "truncate"); }
+static void swap(void) {
+    check(fs_unlink(&fs, "/big"), "unlink");
+    write_file("/d.txt", 'g', 0, 2);
+}
 static void rm_dir(void)    { check(fs_rmdir(&fs, "/docs"), "rmdir"); }
 
-static const struct { const char *name; void (*run)(void); } steps[] = {
-    {"create a.txt, 2 blocks", create},
-    {"append a block", append},
-    {"mkdir docs", make_dir},
-    {"mv a.txt docs", move},
-    {"ln docs/a.txt b.txt", hard_link},
-    {"rm docs/a.txt", unlink_1},
-    {"rm b.txt", unlink_2},
-    {"create c.txt, 3 blocks", reuse},
-    {"overwrite 2 of them", overwrite},
-    {"create c.tmp", save_new},
-    {"mv c.tmp c.txt", replace},
-    {"create big, 13 blocks", big_file},
-    {"truncate big", cut},
-    {"rmdir docs", rm_dir},
+static const struct {
+    const char *name;
+    void (*run)(void);
+    int may_mix;    // with -o, a crash may leave old and new contents mixed
+} steps[] = {
+    {"create a.txt, 2 blocks", create, 0},
+    {"append a block", append, 0},
+    {"mkdir docs", make_dir, 0},
+    {"mv a.txt docs", move, 0},
+    {"ln docs/a.txt b.txt", hard_link, 0},
+    {"rm docs/a.txt", unlink_1, 0},
+    {"rm b.txt", unlink_2, 0},
+    {"create c.txt, 3 blocks", reuse, 0},
+    {"overwrite 2 of them", overwrite, 1},
+    {"create c.tmp", save_new, 0},
+    {"mv c.tmp c.txt", replace, 0},
+    {"create big, 13 blocks", big_file, 0},
+    {"truncate big", cut, 0},
+    {"rmdir docs", rm_dir, 0},
+    {"rm big, create d.txt", swap, 0},
 };
 #define NSTEPS ((int)(sizeof(steps) / sizeof(steps[0])))
 
@@ -208,6 +218,7 @@ static void examine(image_t image, const char *tree_before, const char *tree_aft
     check(fs_mount(&f, &d), "mount");
     describe(&f, "", tree);
     free(f.open_count);
+    free(f.freed);
     disk_close(&d);
     if (strcmp(tree, tree_after) == 0)
         after++;
@@ -295,13 +306,15 @@ static void run_step(int s, image_t base) {
 
 int main(int argc, char *argv[]) {
     int opt;
-    while ((opt = getopt(argc, argv, "rv")) != -1) {
+    while ((opt = getopt(argc, argv, "rvo")) != -1) {
         if (opt == 'r')
             reorder = 1;
         else if (opt == 'v')
             verbose = 1;
+        else if (opt == 'o')
+            ordered = 1;
         else {
-            fprintf(stderr, "usage: %s [-r] [-v]\n", argv[0]);
+            fprintf(stderr, "usage: %s [-r] [-v] [-o]\n", argv[0]);
             return 2;
         }
     }
@@ -313,6 +326,7 @@ int main(int argc, char *argv[]) {
     check(disk_create(&disk, path, IMAGE_BLOCKS), path);
     check(fs_format(&disk, &sb), "format");
     check(fs_mount(&fs, &disk), "mount");
+    fs.ordered = ordered;
     check(fs_mark_mounted(&fs), "mount");
 
     static image_t base;    // what's on the disk before each step
@@ -325,7 +339,7 @@ int main(int argc, char *argv[]) {
     int bad = 0;
     for (int s = 0; s < NSTEPS; s++) {
         run_step(s, base);
-        bad += damaged + neither;
+        bad += damaged + (ordered && steps[s].may_mix ? 0 : neither);
     }
     fs_destroy(&fs);
     disk_close(&disk);
