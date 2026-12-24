@@ -114,6 +114,7 @@ int fs_chown(struct fs *fs, uint32_t ino, uint32_t uid, uint32_t gid);
 int fs_set_times(struct fs *fs, uint32_t ino, const struct timespec tv[2]);
 int fs_create(struct fs *fs, const char *path, uint32_t mode, struct owner who);
 int fs_link(struct fs *fs, const char *from, const char *to);
+int fs_adopt(struct fs *fs, uint32_t ino);
 int fs_symlink(struct fs *fs, const char *target, const char *path, struct owner who);
 int fs_readlink(struct fs *fs, uint32_t ino, char *buf, size_t size);
 int fs_unlink(struct fs *fs, const char *path);

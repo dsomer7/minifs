@@ -338,7 +338,7 @@ int main(int argc, char *argv[]) {
     fs.atime = atime;
     if (fs.unclean)
         fprintf(stderr, "%s: was not unmounted cleanly; "
-                        "free counts may be wrong\n", image);
+                        "run fsck.minifs on it\n", image);
     ret = fuse_main(args.argc, args.argv, &minifs_ops, NULL);
     fuse_opt_free_args(&args);
     disk_close(&disk);

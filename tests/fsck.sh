@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Break an image in every way fsck knows about, one at a time, and check that it notices.
+# Break an image in every way fsck knows about, one at a time. Check that it notices, that -y
+# repairs it, and that everything the damage didn't touch is still there.
 set -u
 
 . tests/lib.sh
@@ -26,7 +27,8 @@ poke() {
     printf "$bytes" | dd of="$IMG" bs=1 seek="$1" conv=notrunc status=none
 }
 
-# damaged MESSAGE [OFFSET NUMBER]...: poke a good image, and see if fsck says MESSAGE.
+# damaged MESSAGE [OFFSET NUMBER]...: poke a good image, and see if fsck says MESSAGE. Then
+# repair it, and check it again.
 damaged() {
     local message=$1 out
     shift
@@ -38,6 +40,9 @@ damaged() {
     out=$("$FSCK" "$IMG")
     expect "exit code for '$message'" "$?" "4"
     expect "fsck's words" "$(grep -oF "$message" <<< "$out")" "$message"
+    "$FSCK" -y "$IMG" > /dev/null
+    expect "repairing '$message'" "$?" "1"
+    healthy
 }
 
 # entry INO N: where entry N of directory INO is in the image.
@@ -79,6 +84,61 @@ damaged "block $docs_block: in use, but marked as free" \
     $((2 * 4096 + docs_block / 32 * 4)) $(($(number $((2 * 4096 + docs_block / 32 * 4))) ^ 1 << docs_block % 32))
 damaged "superblock: says 7 blocks are free" 36 7
 damaged "superblock: says 7 inodes are free" 40 7
+
+# --- what a repair keeps
+# repaired [OFFSET NUMBER]...: poke a good image, repair it, and mount it.
+repaired() {
+    cp "$IMG.good" "$IMG"
+    while [ $# -gt 0 ]; do
+        poke "$1" "$2"
+        shift 2
+    done
+    "$FSCK" -y "$IMG" > /dev/null
+    mount_fs
+}
+tree() { (cd "$MNT" && find . | sort | tr '\n' ' '); }
+
+repaired 4096 0 $((2 * 4096)) 0 36 0 40 0
+expect "without bitmaps, nothing is lost" "$(tree)" \
+    ". ./big.bin ./docs ./docs/a.txt ./docs/sub ./docs/sub/b.txt "
+echo new > "$MNT/new"
+expect "and a new file takes nobody's block" "$(cat "$MNT"/docs/a.txt "$MNT/docs/sub/b.txt")" \
+    "$(printf 'hello\nbye')"
+unmount_fs
+healthy
+
+repaired $(entry 1 2) 0
+expect "a lost directory, with its contents" "$(tree)" \
+    ". ./big.bin ./lost+found ./lost+found/#2 ./lost+found/#2/a.txt ./lost+found/#2/sub ./lost+found/#2/sub/b.txt "
+expect "links in lost+found" "$(stat -c %h "$MNT/lost+found" "$MNT/lost+found/#2" | tr '\n' ' ')" "3 3 "
+unmount_fs
+healthy
+
+repaired $(inode 1 0) 0
+expect "a lost root" "$(ls "$MNT/lost+found" | tr '\n' ' ')" "#2 #5 "
+expect "and what was in it" "$(cat "$MNT/lost+found/#2/a.txt")" "hello"
+unmount_fs
+healthy
+
+# Inode 4 loses its name and has no links left: somebody deleted it while it was open
+repaired $(entry 2 3) 0 $(inode 4 0) 0100644
+expect "a deleted file is not brought back" "$(tree)" ". ./big.bin ./docs ./docs/sub ./docs/sub/b.txt "
+unmount_fs
+healthy
+
+# Inode 4 is lost and found, deleted, used for another file, and lost again
+repaired $(entry 2 3) 0
+rm "$MNT/lost+found/#4"
+echo again > "$MNT/again"
+expect "the inode is used again" "$(stat -c %i "$MNT/again")" "4"
+: > "$MNT/lost+found/#4"
+unmount_fs
+poke $(entry 1 5) 0
+"$FSCK" -y "$IMG" > /dev/null
+mount_fs
+expect "a name that's taken" "$(cat "$MNT/lost+found/#4.1")" "again"
+unmount_fs
+healthy
 
 # --- images it can't check
 cp "$IMG.good" "$IMG"

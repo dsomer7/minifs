@@ -4,6 +4,7 @@
 #include <limits.h>
 #include <linux/fs.h>   // RENAME_NOREPLACE and RENAME_EXCHANGE
 #include <stddef.h>     // offsetof
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -1121,6 +1122,37 @@ static int change_parent(
         ret = add_link(fs, to, 1);
     if (ret == 0)
         ret = add_link(fs, from, -1);
+    return ret;
+}
+
+
+// fsck found inode 'ino', which has no name. Call it "#ino", in the directory /lost+found
+int fs_adopt(struct fs *fs, uint32_t ino) {
+    int dir = fs_lookup(fs, "/lost+found");
+    if (dir == -ENOENT)
+        dir = fs_create(fs, "/lost+found", S_IFDIR | 0700, (struct owner){getuid(), getgid()});
+    if (dir < 0)
+        return dir;
+    struct inode in;
+    int ret = read_inode(fs, dir, &in);
+    if (ret < 0)
+        return ret;
+    if (!S_ISDIR(in.mode))
+        return -ENOTDIR;
+
+    // "#7" may be taken, by an inode 7 that was found long ago: then try "#7.1", "#7.2"...
+    char name[FS_NAME_MAX + 1];
+    snprintf(name, sizeof(name), "#%u", ino);
+    for (int i = 1; dir_find(fs, dir, name) >= 0; i++)
+        snprintf(name, sizeof(name), "#%u.%d", ino, i);
+
+    ret = dir_add(fs, dir, name, ino);
+    if (ret == 0)
+        ret = add_link(fs, ino, 1);
+    if (ret == 0)
+        ret = read_inode(fs, ino, &in);
+    if (ret == 0 && S_ISDIR(in.mode))   // a directory: its ".." has to lead here
+        ret = change_parent(fs, ino, dir_find(fs, ino, ".."), dir);
     return ret;
 }
 
