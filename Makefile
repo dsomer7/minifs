@@ -16,10 +16,16 @@ build/fsck.minifs: build/fsck.o build/fs.o build/disk.o
 build/crashtest: build/crash.o build/fs.o build/disk.o
 	$(CC) $^ -o $@
 
+build/bench: build/bench.o build/fs.o build/disk.o
+	$(CC) $^ -o $@
+
 build/%.o: src/%.c | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
 build/crash.o: tests/crash.c | build
+	$(CC) $(CFLAGS) -Isrc -c $< -o $@
+
+build/bench.o: tests/bench.c | build
 	$(CC) $(CFLAGS) -Isrc -c $< -o $@
 
 build:
@@ -36,9 +42,12 @@ crash: all build/crashtest
 	./build/crashtest -r
 	./build/crashtest -r -o
 
+bench: all build/bench
+	./tests/bench.sh
+
 clean:
 	rm -rf build
 
 -include build/*.d
 
-.PHONY: all test crash clean
+.PHONY: all test crash bench clean
