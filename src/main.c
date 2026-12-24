@@ -251,7 +251,7 @@ static int minifs_fsync(
     (void)path;
     (void)datasync;
     (void)fi;
-    return disk_flush(&disk);
+    return fs_sync(&fs);
 }
 
 

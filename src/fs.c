@@ -299,12 +299,18 @@ int fs_mount(struct fs *fs, struct disk *disk) {
 }
 
 
+// Put everything onto the disk, with free counts that match
+int fs_sync(struct fs *fs) {
+    int ret = write_super(fs);
+    return ret < 0 ? ret : disk_flush(fs->disk);
+}
+
+
 // Mark the image as mounted, on the disk itself, not just in the cache.
 // Only call this once the mount has succeeded
 int fs_mark_mounted(struct fs *fs) {
     fs->sb.state = FS_MOUNTED;
-    int ret = write_super(fs);
-    return ret < 0 ? ret : disk_flush(fs->disk);
+    return fs_sync(fs);
 }
 
 

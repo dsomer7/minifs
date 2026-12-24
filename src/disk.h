@@ -22,6 +22,8 @@ struct disk {
     uint32_t nblocks;  // the size of the image, in blocks
     struct cache_entry *cache;  // DISK_CACHE_BLOCKS entries
     uint64_t reads, writes, hits;   // counters, for the curious
+    // If set, called for every block that's written to the image, and with NULL for every fsync
+    void (*on_write)(uint32_t blockno, const void *data);
 };
 
 // All functions that can fail return a negative errno

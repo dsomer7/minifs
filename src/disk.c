@@ -12,6 +12,7 @@
 static int cache_init(struct disk *d) {
     d->cache = calloc(DISK_CACHE_BLOCKS, sizeof(struct cache_entry));
     d->reads = d->writes = d->hits = 0;
+    d->on_write = NULL;
     return d->cache == NULL ? -ENOMEM : 0;
 }
 
@@ -105,12 +106,22 @@ static int raw_write(
     const void *buf
 ) {
     d->writes++;
+    if (d->on_write != NULL)
+        d->on_write(blockno, buf);
     ssize_t n = pwrite(d->fd, buf, FS_BLOCK_SIZE, (off_t)blockno * FS_BLOCK_SIZE);
     if (n < 0)
         return -errno;
     if (n != FS_BLOCK_SIZE)
         return -EIO;
     return 0;
+}
+
+
+// Wait until everything written so far is on the real disk
+static int raw_sync(struct disk *d) {
+    if (d->on_write != NULL)
+        d->on_write(0, NULL);
+    return fsync(d->fd) < 0 ? -errno : 0;
 }
 
 
@@ -189,5 +200,5 @@ int disk_flush(struct disk *d) {
         if (ret < 0)
             return ret;
     }
-    return fsync(d->fd) < 0 ? -errno : 0;
+    return raw_sync(d);
 }

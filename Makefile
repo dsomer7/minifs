@@ -13,8 +13,14 @@ build/mkfs.minifs: build/mkfs.o build/fs.o build/disk.o
 build/fsck.minifs: build/fsck.o build/fs.o build/disk.o
 	$(CC) $^ -o $@
 
+build/crashtest: build/crash.o build/fs.o build/disk.o
+	$(CC) $^ -o $@
+
 build/%.o: src/%.c | build
 	$(CC) $(CFLAGS) -c $< -o $@
+
+build/crash.o: tests/crash.c | build
+	$(CC) $(CFLAGS) -Isrc -c $< -o $@
 
 build:
 	mkdir -p build
@@ -24,9 +30,12 @@ test: all
 	./tests/users.sh
 	./tests/fsck.sh
 
+crash: all build/crashtest
+	./build/crashtest
+
 clean:
 	rm -rf build
 
 -include build/*.d
 
-.PHONY: all test clean
+.PHONY: all test crash clean

@@ -99,6 +99,7 @@ int fs_format(struct disk *disk, struct fs_super *sb);
 int fs_read_super(struct disk *disk, struct fs_super *sb);
 int fs_mount(struct fs *fs, struct disk *disk);
 int fs_mark_mounted(struct fs *fs);
+int fs_sync(struct fs *fs);
 void fs_destroy(struct fs *fs);
 int fs_statfs(struct fs *fs, struct statvfs *sv);
 int fs_lookup(struct fs *fs, const char *path);
