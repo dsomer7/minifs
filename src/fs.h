@@ -12,12 +12,14 @@
 #define FS_ROOT_INO      1
 #define FS_NAME_MAX      59
 #define FS_NDIRECT       12
-#define FS_MAX_FILE_SIZE (FS_NDIRECT * FS_BLOCK_SIZE)
+#define FS_PTRS_PER_BLOCK (FS_BLOCK_SIZE / 4)   // 1024 block numbers in a pointer block
+#define FS_MAX_BLOCKS    (FS_NDIRECT + FS_PTRS_PER_BLOCK + FS_PTRS_PER_BLOCK * FS_PTRS_PER_BLOCK)
+#define FS_MAX_FILE_SIZE ((uint64_t)FS_MAX_BLOCKS * FS_BLOCK_SIZE)
 
 
 // ---------- The on-disk format ----------
 #define FS_MAGIC                0x53464E4D  // the bytes 4D 4E 46 53: "MNFS"
-#define FS_VERSION              2
+#define FS_VERSION              3
 #define FS_INODE_SIZE           128
 #define FS_INODES_PER_BLOCK     (FS_BLOCK_SIZE / FS_INODE_SIZE)
 #define FS_BITS_PER_BLOCK       (FS_BLOCK_SIZE * 8)
@@ -52,14 +54,15 @@ struct fs_time {
 
 // One file or directory: entry 'ino' of the inode table
 struct inode {
-    uint32_t mode;                  // file type and permissions, as in st_mode; 0 = free
-    uint32_t nlink;                 // how many directory entries point here
+    uint16_t mode;                  // file type and permissions, as in st_mode; 0 = free
+    uint16_t nlink;                 // how many directory entries point here
+    uint32_t blocks;                // blocks in use, data and pointer blocks together
     uint32_t uid, gid;              // owner
     uint64_t size;                  // length of the data in bytes
     struct fs_time atime, mtime, ctime;
-    uint32_t direct[FS_NDIRECT];    // the data's block numbers; 0 = none
-    uint32_t indirect;
-    uint32_t double_indirect;
+    uint32_t direct[FS_NDIRECT];    // the first blocks of the data; 0 = a hole
+    uint32_t indirect;              // a block of numbers of data blocks
+    uint32_t double_indirect;       // a block of numbers of blocks like that
 };
 _Static_assert(sizeof(struct inode) == FS_INODE_SIZE, "an inode must fill exactly one slot of the inode table");
 

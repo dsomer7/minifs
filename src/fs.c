@@ -309,47 +309,166 @@ int fs_statfs(struct fs *fs, struct statvfs *sv) {
 }
 
 
-// Grow or shrink an inode's data to exactly 'size' bytes. New bytes are 0
+// ---------- Which block holds what: direct, indirect, double indirect ----------
+
+// The block number in *ptr. If it's 0, a hole, and 'alloc' is set, put a new block there first.
+// Returns 0 for a hole
+static int follow(
+    struct fs *fs,
+    struct inode *in,
+    uint32_t *ptr,
+    int alloc
+) {
+    if (*ptr == 0 && alloc) {
+        int b = alloc_block(fs);
+        if (b < 0)
+            return b;
+        *ptr = b;
+        in->blocks++;
+    }
+    return *ptr;
+}
+
+
+// The same for entry 'i' of pointer block 'b'
+static int follow_entry(
+    struct fs *fs,
+    struct inode *in,
+    uint32_t b,
+    uint32_t i,
+    int alloc
+) {
+    uint32_t ptrs[FS_PTRS_PER_BLOCK];
+    int ret = disk_read(fs->disk, b, ptrs);
+    if (ret < 0)
+        return ret;
+    uint32_t old = ptrs[i];
+    int next = follow(fs, in, &ptrs[i], alloc);
+    if (next > 0 && ptrs[i] != old) {
+        ret = disk_write(fs->disk, b, ptrs);
+        if (ret < 0)
+            return ret;
+    }
+    return next;
+}
+
+
+// The number of the block that holds block 'n' of a file's data, or 0 if that's a hole.
+// With 'alloc', fill the hole: the caller must write the inode back afterwards
+static int get_block(
+    struct fs *fs,
+    struct inode *in,
+    uint32_t n,
+    int alloc
+) {
+    if (n < FS_NDIRECT)
+        return follow(fs, in, &in->direct[n], alloc);
+
+    n -= FS_NDIRECT;
+    if (n < FS_PTRS_PER_BLOCK) {
+        int b = follow(fs, in, &in->indirect, alloc);
+        if (b > 0)
+            b = follow_entry(fs, in, b, n, alloc);
+        return b;
+    }
+
+    n -= FS_PTRS_PER_BLOCK;
+    int b = follow(fs, in, &in->double_indirect, alloc);
+    if (b > 0)
+        b = follow_entry(fs, in, b, n / FS_PTRS_PER_BLOCK, alloc);
+    if (b > 0)
+        b = follow_entry(fs, in, b, n % FS_PTRS_PER_BLOCK, alloc);
+    return b;
+}
+
+
+// Free what hangs off *ptr, except its first 'keep' data blocks. 'depth' says what *ptr is:
+// 0 for a data block, 1 for a block of pointers to data, 2 for a block of pointers to those.
+// A pointer block goes too when nothing below it is kept
+static int free_tree(
+    struct fs *fs,
+    struct inode *in,
+    uint32_t *ptr,
+    int depth,
+    uint32_t keep
+) {
+    if (*ptr == 0)
+        return 0;   // a hole: nothing to free
+    if (depth > 0) {
+        uint32_t ptrs[FS_PTRS_PER_BLOCK];
+        int ret = disk_read(fs->disk, *ptr, ptrs);
+        if (ret < 0)
+            return ret;
+        uint32_t span = depth == 1 ? 1 : FS_PTRS_PER_BLOCK;     // data blocks per entry
+        for (uint32_t i = keep / span; i < FS_PTRS_PER_BLOCK; i++) {
+            ret = free_tree(fs, in, &ptrs[i], depth - 1, i == keep / span ? keep % span : 0);
+            if (ret < 0)
+                return ret;
+        }
+        if (keep > 0)
+            return disk_write(fs->disk, *ptr, ptrs);
+    }
+    if (keep == 0) {
+        free_block(fs, *ptr);
+        *ptr = 0;
+        in->blocks--;
+    }
+    return 0;
+}
+
+
+// Free all of a file's blocks except those that hold its first 'keep' data blocks
+static int free_blocks_after(struct fs *fs, struct inode *in, uint32_t keep) {
+    for (uint32_t i = keep; i < FS_NDIRECT; i++)
+        free_tree(fs, in, &in->direct[i], 0, 0);
+
+    keep = keep > FS_NDIRECT ? keep - FS_NDIRECT : 0;
+    int ret = free_tree(fs, in, &in->indirect, 1, keep);
+    if (ret < 0)
+        return ret;
+
+    keep = keep > FS_PTRS_PER_BLOCK ? keep - FS_PTRS_PER_BLOCK : 0;
+    return free_tree(fs, in, &in->double_indirect, 2, keep);
+}
+
+
+// How many blocks it takes to hold 'size' bytes
+static uint32_t blocks_for(uint64_t size) {
+    return (size + FS_BLOCK_SIZE - 1) / FS_BLOCK_SIZE;
+}
+
+
+// Grow or shrink an inode's data to exactly 'size' bytes. Growing leaves a hole
 static int resize(
-    struct fs *fs, 
-    struct inode *in, 
+    struct fs *fs,
+    struct inode *in,
     uint64_t size
 ) {
     if (size > FS_MAX_FILE_SIZE)
         return -EFBIG;
-    uint32_t old_count = (in->size + FS_BLOCK_SIZE - 1) / FS_BLOCK_SIZE;
-    uint32_t new_count = (size + FS_BLOCK_SIZE - 1) / FS_BLOCK_SIZE;
 
     // Shrinking into the middle of a block: zero the rest of that block,
     // so that growing the file again later shows zeros, not old data
     if (size < in->size && size % FS_BLOCK_SIZE != 0) {
-        char block[FS_BLOCK_SIZE];
-        uint32_t b = in->direct[size / FS_BLOCK_SIZE];
-        int ret = disk_read(fs->disk, b, block);
-        if (ret < 0)
-            return ret;
-        memset(block + size % FS_BLOCK_SIZE, 0, FS_BLOCK_SIZE - size % FS_BLOCK_SIZE);
-        ret = disk_write(fs->disk, b, block);
-        if (ret < 0)
-            return ret;
+        int b = get_block(fs, in, size / FS_BLOCK_SIZE, 0);
+        if (b < 0)
+            return b;
+        if (b > 0) {
+            char block[FS_BLOCK_SIZE];
+            int ret = disk_read(fs->disk, b, block);
+            if (ret < 0)
+                return ret;
+            memset(block + size % FS_BLOCK_SIZE, 0, FS_BLOCK_SIZE - size % FS_BLOCK_SIZE);
+            ret = disk_write(fs->disk, b, block);
+            if (ret < 0)
+                return ret;
+        }
     }
 
-    // Growing: a new, zeroed block for every new block of the file
-    for (uint32_t i = old_count; i < new_count; i++) {
-        int b = alloc_block(fs);
-        if (b < 0) {
-            while (i-- > old_count) {   // undo: give back what we took
-                free_block(fs, in->direct[i]);
-                in->direct[i] = 0;
-            }
-            return b;
-        }
-        in->direct[i] = b;
-    }
-    // Shrinking: give back the blocks past the new end
-    for (uint32_t i = new_count; i < old_count; i++) {
-        free_block(fs, in->direct[i]);
-        in->direct[i] = 0;
+    if (size < in->size) {
+        int ret = free_blocks_after(fs, in, blocks_for(size));
+        if (ret < 0)
+            return ret;
     }
     in->size = size;
     return 0;
@@ -380,10 +499,17 @@ int fs_read(
         size_t n = FS_BLOCK_SIZE - start;
         if (n > size - done)
             n = size - done;
-        ret = disk_read(fs->disk, in.direct[pos / FS_BLOCK_SIZE], block);
-        if (ret < 0)
-            return ret;
-        memcpy((char *)buf + done, block + start, n);
+        int b = get_block(fs, &in, pos / FS_BLOCK_SIZE, 0);
+        if (b < 0)
+            return b;
+        if (b == 0) {   // a hole reads as zeros
+            memset((char *)buf + done, 0, n);
+        } else {
+            ret = disk_read(fs->disk, b, block);
+            if (ret < 0)
+                return ret;
+            memcpy((char *)buf + done, block + start, n);
+        }
         done += n;
     }
     return size;
@@ -392,44 +518,50 @@ int fs_read(
 
 int fs_write(
     struct fs *fs,
-    uint32_t ino, 
-    const void *buf, 
-    size_t size, 
+    uint32_t ino,
+    const void *buf,
+    size_t size,
     off_t offset
 ) {
     struct inode in;
     int ret = read_inode(fs, ino, &in);
     if (ret < 0)
         return ret;
-    if (offset + size > in.size) {
-        ret = resize(fs, &in, offset + size);
-        if (ret < 0)
-            return ret;
-    }
+    if (offset + size > FS_MAX_FILE_SIZE)
+        return -EFBIG;
 
     char block[FS_BLOCK_SIZE];
     size_t done = 0;
     while (done < size) {
         uint64_t pos = offset + done;
-        uint32_t b = in.direct[pos / FS_BLOCK_SIZE];
         size_t start = pos % FS_BLOCK_SIZE;
         size_t n = FS_BLOCK_SIZE - start;
         if (n > size - done)
             n = size - done;
-        if (n < FS_BLOCK_SIZE) {    // part of the block: read it first
+        int b = get_block(fs, &in, pos / FS_BLOCK_SIZE, 1);
+        ret = b < 0 ? b : 0;
+        if (ret == 0 && n < FS_BLOCK_SIZE)  // part of the block: read it first
             ret = disk_read(fs->disk, b, block);
-            if (ret < 0)
-                return ret;
+        if (ret == 0) {
+            memcpy(block + start, (const char *)buf + done, n);
+            ret = disk_write(fs->disk, b, block);
         }
-        memcpy(block + start, (const char *)buf + done, n);
-        ret = disk_write(fs->disk, b, block);
         if (ret < 0)
-            return ret;
+            break;
         done += n;
     }
-    in.mtime = in.ctime = now();
-    ret = write_inode(fs, ino, &in);
-    return ret < 0 ? ret : (int)size;
+
+    if (done > 0) {
+        if (offset + done > in.size)
+            in.size = offset + done;
+        in.mtime = in.ctime = now();
+    }
+    if (ret < 0)    // stopped early: give back any block past the end that holds no data
+        free_blocks_after(fs, &in, blocks_for(in.size));
+    int err = write_inode(fs, ino, &in);
+    if (err < 0)
+        return err;
+    return done > 0 ? (int)done : ret;
 }
 
 
@@ -737,8 +869,7 @@ int fs_stat(
     st->st_uid = in.uid;
     st->st_gid = in.gid;
     st->st_size = in.size;
-    st->st_blocks = (in.size + FS_BLOCK_SIZE - 1) / FS_BLOCK_SIZE
-                    * (FS_BLOCK_SIZE / 512);
+    st->st_blocks = (blkcnt_t)in.blocks * (FS_BLOCK_SIZE / 512);
     st->st_atim = (struct timespec){in.atime.sec, in.atime.nsec};
     st->st_mtim = (struct timespec){in.mtime.sec, in.mtime.nsec};
     st->st_ctim = (struct timespec){in.ctime.sec, in.ctime.nsec};

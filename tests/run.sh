@@ -107,17 +107,43 @@ rm -r d1
 expect "rm -r" "$(ls)" "$(printf 'a.txt\nbig.txt')"
 expect "links of root" "$(stat -c %h .)" "2"
 
+# --- indirect blocks and holes
+free_before=$(stat -f -c %f .)
+sizes=
+for n in 12 13 1036 1037; do
+    head -c $((n * 4096)) /dev/zero > zeros.bin
+    sizes+="$n:$(($(stat -c %b zeros.bin) / 8)) "
+done
+expect "blocks with pointer blocks" "$sizes" "12:12 13:14 1036:1037 1037:1040 "
+seq 1000000 > huge.txt
+expect "double indirect" "$(md5sum < huge.txt)" "$(seq 1000000 | md5sum)"
+truncate -s 1M huge.txt
+expect "cut to single indirect" "$(stat -c %b huge.txt)" "$((257 * 8))"
+expect "the rest is intact" "$(md5sum < huge.txt)" "$(seq 1000000 | head -c 1M | md5sum)"
+truncate -s 4299210752 hole.bin
+expect "the biggest file is one hole" "$(stat -c '%s %b' hole.bin)" "4299210752 0"
+expect_error "one byte more" "File too large" truncate -s 4299210753 hole.bin
+printf end | dd of=hole.bin bs=1 seek=4299210749 conv=notrunc status=none
+expect "its last block" "$(stat -c %b hole.bin) $(tail -c 3 hole.bin)" "24 end"
+expect "a hole reads as zeros" "$(head -c 1M hole.bin | tr -d '\0' | wc -c)" "0"
+expect_error "disk full" "No space left" dd if=/dev/zero of=full.bin bs=64K status=none
+expect "every block used" "$(stat -f -c %f .)" "0"
+truncate -s -4K full.bin
+truncate -s 48K one.bin # the 13th block needs a pointer block too: 2 blocks, and 1 is free
+expect_error "one block short" "No space left" bash -c 'echo x >> one.bin'
+expect "a failed write takes nothing" "$(stat -c %b one.bin) $(stat -f -c %f .)" "0 1"
+rm zeros.bin huge.txt hole.bin full.bin one.bin
+expect "pointer blocks freed" "$(stat -f -c %f .)" "$free_before"
+
 # --- errors
 expect_error "missing file" "No such file" cat nope
 expect_error "file as a directory" "Not a directory" cat a.txt/x
 expect_error "name too long" "File name too long" touch "$(printf '%060d' 0)"
-expect_error "file too large" "File too large" truncate -s 100M a.txt
-expect_error "more than 12 blocks" "File too large" \
-    dd if=/dev/zero of=c.txt bs=49153 count=1 status=none
+expect_error "file too large" "File too large" truncate -s 5G a.txt
 expect_error "create twice" "File exists" mkdir a.txt
 
 # --- deleting frees inodes and space
-rm a.txt big.txt c.txt
+rm a.txt big.txt
 expect "inodes freed" "$(stat -f -c %d .)" "4094"
 # 131 blocks of metadata, and the root keeps its block of empty slots.
 expect "space freed" "$(stat -f -c %f .)" "16252"
