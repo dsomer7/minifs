@@ -6,6 +6,7 @@
 #define FS_BLOCK_SIZE       4096
 #define DISK_CACHE_BLOCKS   1024    // 4 MiB of cache
 #define DISK_MAX_CHANGES    1000    // blocks in one transaction
+#define DISK_BUCKETS        1024    // of the hash table that finds them
 #define JOURNAL_DESCRIPTOR  0x4C4E524A  // "JRNL"
 #define JOURNAL_COMMIT      0x454E4F44  // "DONE"
 
@@ -45,6 +46,9 @@ struct disk {
     // The running transaction: everything that was changed since the last disk_flush
     struct change *changes;
     uint32_t nchanges, max_changes;
+    // To find a change by its block number: chains of changes, one chain for every bucket
+    uint16_t first_change[DISK_BUCKETS];    // the index of the first in the chain, plus 1. 0: none
+    uint16_t next_change[DISK_MAX_CHANGES]; // the same, for the one after change i
     // Where the journal is. 0 blocks: there's none, and disk_flush writes in place right away
     uint32_t journal_start, journal_blocks;
     uint32_t sequence;          // the number of the running transaction

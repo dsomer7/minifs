@@ -1,3 +1,4 @@
+#define _DEFAULT_SOURCE     // for pwritev, which isn't in POSIX
 #include "disk.h"
 
 #include <errno.h>
@@ -6,15 +7,18 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
-#define FNV_START 2166136261u   // where every checksum starts
+#define FNV_START 14695981039346656037u     // where every checksum starts
+#define MAX_IOV   1024      // pwritev takes no more pieces than this
 
 
 static int cache_init(struct disk *d) {
     d->cache = calloc(DISK_CACHE_BLOCKS, sizeof(struct cache_entry));
     d->changes = calloc(DISK_MAX_CHANGES, sizeof(struct change));
     d->nchanges = 0;
+    memset(d->first_change, 0, sizeof(d->first_change));
     d->max_changes = DISK_MAX_CHANGES;
     d->journal_start = d->journal_blocks = d->sequence = 0;
     d->reads = d->writes = d->hits = 0;
@@ -108,20 +112,23 @@ static int raw_read(
 }
 
 
+// Write 'n' blocks to consecutive places, 'blockno' and after, with one system call
 static int raw_write(
     struct disk *d,
     uint32_t blockno,
-    const void *buf
+    struct iovec *iov,
+    uint32_t n
 ) {
-    d->writes++;
-    if (d->on_write != NULL)
-        d->on_write(blockno, buf);
-    ssize_t n = pwrite(d->fd, buf, FS_BLOCK_SIZE, (off_t)blockno * FS_BLOCK_SIZE);
-    if (n < 0)
+    d->writes += n;
+    for (uint32_t i = 0; i < n; i++) {
+        iov[i].iov_len = FS_BLOCK_SIZE;
+        if (d->on_write != NULL)
+            d->on_write(blockno + i, iov[i].iov_base);
+    }
+    ssize_t done = pwritev(d->fd, iov, n, (off_t)blockno * FS_BLOCK_SIZE);
+    if (done < 0)
         return -errno;
-    if (n != FS_BLOCK_SIZE)
-        return -EIO;
-    return 0;
+    return done == (ssize_t)n * FS_BLOCK_SIZE ? 0 : -EIO;
 }
 
 
@@ -141,11 +148,22 @@ static struct cache_entry *slot(struct disk *d, uint32_t blockno) {
 
 // The changed version of a block, or NULL if it hasn't changed since the last disk_flush
 static struct change *find_change(struct disk *d, uint32_t blockno) {
-    for (uint32_t i = d->nchanges; i > 0; i--) {    // the newest first: they're used the most
+    for (int i = d->first_change[blockno % DISK_BUCKETS]; i != 0; i = d->next_change[i - 1]) {
         if (d->changes[i - 1].blockno == blockno)
             return &d->changes[i - 1];
     }
     return NULL;
+}
+
+
+// Add an empty change to the running transaction, at the front of its chain
+static struct change *new_change(struct disk *d, uint32_t blockno) {
+    uint32_t bucket = blockno % DISK_BUCKETS;
+    d->next_change[d->nchanges] = d->first_change[bucket];
+    d->first_change[bucket] = d->nchanges + 1;
+    struct change *c = &d->changes[d->nchanges++];
+    c->blockno = blockno;
+    return c;
 }
 
 
@@ -198,8 +216,7 @@ static int add_change(
             if (ret < 0)
                 return ret;
         }
-        c = &d->changes[d->nchanges++];
-        c->blockno = blockno;
+        c = new_change(d, blockno);
     }
     memcpy(c->data, buf, FS_BLOCK_SIZE);
     c->in_place = in_place;
@@ -218,11 +235,16 @@ int disk_write_in_place(struct disk *d, uint32_t blockno, const void *buf) {
 }
 
 
-// Add a block to a checksum. This is FNV-1a: simple, and good enough to notice an accident
-static uint32_t add_checksum(uint32_t sum, const void *block) {
-    const uint8_t *p = block;
-    for (int i = 0; i < FS_BLOCK_SIZE; i++)
-        sum = (sum ^ p[i]) * 16777619;
+// Add a block to a checksum. Like FNV-1a, but 8 bytes at a time. The last step lets the upper
+// half have a say in the lower one: a multiplication only carries upwards
+static uint64_t add_checksum(uint64_t sum, const void *block) {
+    const char *p = block;
+    for (int i = 0; i < FS_BLOCK_SIZE; i += 8) {
+        uint64_t word;
+        memcpy(&word, p + i, 8);
+        sum = (sum ^ word) * 1099511628211u;
+        sum ^= sum >> 32;
+    }
     return sum;
 }
 
@@ -248,14 +270,14 @@ int disk_recover(struct disk *d, uint32_t start, uint32_t nblocks) {
 
     // Are these the blocks that the commit block is about?
     char block[FS_BLOCK_SIZE];
-    uint32_t sum = add_checksum(FNV_START, &first);
+    uint64_t sum = add_checksum(FNV_START, &first);
     for (uint32_t i = 0; i < first.count; i++) {
         ret = disk_read(d, start + 1 + i, block);
         if (ret < 0)
             return ret;
         sum = add_checksum(sum, block);
     }
-    if (sum != last.checksum)
+    if ((uint32_t)sum != last.checksum)
         return 0;
 
     for (uint32_t i = 0; i < first.count; i++) {
@@ -296,19 +318,31 @@ int disk_use_journal(struct disk *d, uint32_t start, uint32_t nblocks) {
 }
 
 
-// Write one group of the running transaction's blocks to where they belong
+// Write one group of the running transaction's blocks to where they belong. Blocks that
+// follow each other, there and in the transaction, are written together
 static int write_changes(struct disk *d, int in_place) {
+    struct iovec iov[MAX_IOV];
+    uint32_t start = 0;     // where the collected blocks go
+    uint32_t n = 0;         // and how many there are
     int ret = 0;
     for (uint32_t i = 0; i < d->nchanges && ret == 0; i++) {
         struct change *c = &d->changes[i];
         if (c->in_place != in_place)
             continue;
-        ret = raw_write(d, c->blockno, c->data);
+        if (n == MAX_IOV || (n > 0 && c->blockno != start + n)) {
+            ret = raw_write(d, start, iov, n);
+            n = 0;
+        }
+        if (n == 0)
+            start = c->blockno;
+        iov[n++].iov_base = c->data;
         struct cache_entry *e = slot(d, c->blockno);
         e->blockno = c->blockno;
         e->valid = 1;
         memcpy(e->data, c->data, FS_BLOCK_SIZE);
     }
+    if (ret == 0 && n > 0)
+        ret = raw_write(d, start, iov, n);
     return ret;
 }
 
@@ -316,21 +350,20 @@ static int write_changes(struct disk *d, int in_place) {
 // Write the running transaction to the journal. When this returns, it's safe
 static int write_journal(struct disk *d) {
     struct journal_block jb = {.magic = JOURNAL_DESCRIPTOR, .sequence = d->sequence};
+    struct iovec iov[MAX_IOV];
+    iov[0].iov_base = &jb;
     for (uint32_t i = 0; i < d->nchanges; i++) {
-        if (!d->changes[i].in_place)
-            jb.blocknos[jb.count++] = d->changes[i].blockno;
+        if (d->changes[i].in_place)
+            continue;
+        jb.blocknos[jb.count++] = d->changes[i].blockno;
+        iov[jb.count].iov_base = d->changes[i].data;
     }
 
     // 1. What we're going to do
-    uint32_t sum = add_checksum(FNV_START, &jb);
-    uint32_t next = d->journal_start;
-    int ret = raw_write(d, next++, &jb);
-    for (uint32_t i = 0; i < d->nchanges && ret == 0; i++) {
-        if (d->changes[i].in_place)
-            continue;
-        sum = add_checksum(sum, d->changes[i].data);
-        ret = raw_write(d, next++, d->changes[i].data);
-    }
+    uint64_t sum = FNV_START;
+    for (uint32_t i = 0; i <= jb.count; i++)
+        sum = add_checksum(sum, iov[i].iov_base);
+    int ret = raw_write(d, d->journal_start, iov, jb.count + 1);
     if (ret == 0)
         ret = raw_sync(d);
     if (ret < 0)
@@ -340,7 +373,8 @@ static int write_journal(struct disk *d) {
     struct journal_block last = {
         .magic = JOURNAL_COMMIT, .sequence = d->sequence, .count = jb.count, .checksum = sum
     };
-    ret = raw_write(d, next, &last);
+    iov[0].iov_base = &last;
+    ret = raw_write(d, d->journal_start + 1 + jb.count, iov, 1);
     return ret < 0 ? ret : raw_sync(d);
 }
 
@@ -363,6 +397,7 @@ int disk_flush(struct disk *d) {
     if (ret < 0)
         return ret;
     d->nchanges = 0;
+    memset(d->first_change, 0, sizeof(d->first_change));
     d->sequence++;
     return 0;
 }

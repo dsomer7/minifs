@@ -79,6 +79,9 @@ ln orig second
 expect "two names, one inode" "$(stat -c '%i %h' orig)" "$(stat -c '%i' second) 2"
 echo two >> second
 expect "one file through both names" "$(cat orig)" "$(printf 'one\ntwo')"
+cat orig second > /dev/null # now the kernel has both in memory
+echo three >> second
+expect "and it stays one file" "$(tail -1 orig)" "three"
 rm orig
 expect "one name left" "$(stat -c %h second) $(head -1 second)" "1 one"
 mkdir ld

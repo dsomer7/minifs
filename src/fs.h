@@ -20,7 +20,7 @@
 
 // ---------- The on-disk format ----------
 #define FS_MAGIC                0x53464E4D  // the bytes 4D 4E 46 53: "MNFS"
-#define FS_VERSION              5
+#define FS_VERSION              6
 #define FS_INODE_SIZE           128
 #define FS_INODES_PER_BLOCK     (FS_BLOCK_SIZE / FS_INODE_SIZE)
 #define FS_BITS_PER_BLOCK       (FS_BLOCK_SIZE * 8)

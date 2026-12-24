@@ -1,5 +1,5 @@
 CC      = gcc
-CFLAGS  = -std=c17 -D_XOPEN_SOURCE=700 -Wall -Wextra -Werror -g -MMD -MP $(shell pkg-config --cflags fuse3)
+CFLAGS  = -std=c17 -D_XOPEN_SOURCE=700 -Wall -Wextra -Werror -O2 -g -MMD -MP $(shell pkg-config --cflags fuse3)
 LDLIBS  = $(shell pkg-config --libs fuse3)
 
 all: build/minifs build/mkfs.minifs build/fsck.minifs

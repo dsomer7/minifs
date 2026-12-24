@@ -20,6 +20,7 @@ static void *minifs_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
     conn->max_write = 128 * 1024;   // no bigger, so that a write always fits into a transaction
     cfg->use_ino = 1; // report our inode numbers, not libfuse's own
     cfg->attr_timeout = 0; // a file with two names: the kernel can't tell what's stale
+    cfg->auto_cache = atime != ATIME_STRICT; // keep the contents of files in memory between two opens
     cfg->hard_remove = hard_remove;
     // FUSE calls this only after a successful mount
     int ret = fs_mark_mounted(&fs);
