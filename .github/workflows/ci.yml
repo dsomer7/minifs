@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: test (${{ matrix.compiler }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install
+        run: sudo apt-get update && sudo apt-get install -y pkg-config fuse3 libfuse3-dev uidmap
+
+      - name: Allow user namespaces, for tests/users.sh
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Build
+        run: make CC=${{ matrix.compiler }}
+
+      - name: Test
+        run: make CC=${{ matrix.compiler }} test
+
+  sanitizers:
+    name: sanitizers (ASan + UBSan)
+    runs-on: ubuntu-24.04
+    env:
+      CC: gcc -fsanitize=address,undefined -fno-sanitize-recover=all
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install
+        run: sudo apt-get update && sudo apt-get install -y pkg-config fuse3 libfuse3-dev uidmap
+
+      - name: Allow user namespaces, for tests/users.sh
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Test
+        run: make CC="$CC" test
+
+  crash:
+    name: crash tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libfuse3-dev
+
+      - name: Crash
+        run: make crash

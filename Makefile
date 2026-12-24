@@ -19,6 +19,9 @@ build/crashtest: build/crash.o build/fs.o build/disk.o
 build/bench: build/bench.o build/fs.o build/disk.o
 	$(CC) $^ -o $@
 
+build/random: build/random.o
+	$(CC) $^ -o $@
+
 build/%.o: src/%.c | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -28,13 +31,17 @@ build/crash.o: tests/crash.c | build
 build/bench.o: tests/bench.c | build
 	$(CC) $(CFLAGS) -Isrc -c $< -o $@
 
+build/random.o: tests/random.c | build
+	$(CC) $(CFLAGS) -c $< -o $@
+
 build:
 	mkdir -p build
 
-test: all build/crashtest
+test: all build/crashtest build/random
 	./tests/run.sh
 	./tests/users.sh
 	./tests/fsck.sh
+	./tests/random.sh
 	./build/crashtest
 	./build/crashtest -o
 

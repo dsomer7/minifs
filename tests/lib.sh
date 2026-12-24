@@ -1,5 +1,6 @@
 # What the test scripts share: making an image, mounting it, and comparing results.
 
+umask 022 # what new files allow must not depend on who runs the tests
 MINIFS=$PWD/build/minifs # a full path: the script won't stay in this directory
 FSCK=$PWD/build/fsck.minifs
 MNT=$(mktemp -d)
@@ -31,6 +32,11 @@ unmount_fs() {
 cleanup() {
     unmount_fs
     rmdir "$MNT"
+    if grep -qE 'Sanitizer|runtime error' "$LOG"; then # only if minifs was built with sanitizers
+        cat "$LOG"
+        rm -f "$IMG" "$LOG"
+        exit 1
+    fi
     rm -f "$IMG" "$LOG"
 }
 trap cleanup EXIT

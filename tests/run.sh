@@ -82,6 +82,9 @@ expect "one file through both names" "$(cat orig)" "$(printf 'one\ntwo')"
 cat orig second > /dev/null # now the kernel has both in memory
 echo three >> second
 expect "and it stays one file" "$(tail -1 orig)" "three"
+# mv notices two names of one file by itself, so call rename(2) directly
+python3 -c "import os; os.rename('orig', 'second')"
+expect "renaming onto another name of itself does nothing" "$(ls orig second 2>&1 | tr '\n' ' ')" "orig second "
 rm orig
 expect "one name left" "$(stat -c %h second) $(head -1 second)" "1 one"
 mkdir ld
@@ -114,9 +117,11 @@ expect_error "into itself" "to a subdirectory of itself" mv to to/box
 expect_error "over a full directory" "Directory not empty" mv -T from to
 mv -T to from
 expect "over an empty directory" "$(cat from/box/x) $(stat -c %h from)" "three 3"
-mv --exchange -T new from/box
-expect "exchange" "$(cat from/box new/x)" "$(printf 'two\nthree')"
-expect "links after an exchange" "$(stat -c %h from) $(stat -c %h new)" "2 2"
+if mv --help | grep -q -- --exchange; then # since coreutils 9.5. random.sh tests it too
+    mv --exchange -T new from/box
+    expect "exchange" "$(cat from/box new/x)" "$(printf 'two\nthree')"
+    expect "links after an exchange" "$(stat -c %h from) $(stat -c %h new)" "2 2"
+fi
 rm -r from new
 
 # --- deleting an open file
