@@ -3,71 +3,9 @@
 # results; then unmount, mount again, and check that everything is still there.
 set -u
 
-MINIFS=$PWD/build/minifs # a full path: the script won't stay in this directory
-MNT=$(mktemp -d)
-IMG=$(mktemp)
-LOG=$(mktemp)
-PID=
-./build/mkfs.minifs "$IMG" 64M > /dev/null
-
-# Mount in the background, and wait until the mount appears. Arguments are passed on to minifs.
-mount_fs() {
-    "$MINIFS" "$IMG" -f "$MNT" "$@" 2>> "$LOG" &
-    PID=$!
-    for _ in $(seq 50); do
-        mountpoint -q "$MNT" && return
-        sleep 0.1
-    done
-    echo "minifs did not mount:"
-    cat "$LOG"
-    exit 1
-}
-
-# Leave the mount, unmount, and wait until minifs has exited.
-unmount_fs() {
-    cd /
-    fusermount3 -u "$MNT" 2> /dev/null
-    wait "$PID"
-}
-
-cleanup() {
-    unmount_fs
-    rmdir "$MNT"
-    rm -f "$IMG" "$LOG"
-}
-trap cleanup EXIT
+. tests/lib.sh
 
 mount_fs
-
-passed=0
-failed=0
-
-# expect WHAT ACTUAL EXPECTED
-expect() {
-    if [ "$2" = "$3" ]; then
-        passed=$((passed + 1))
-    else
-        echo "FAIL: $1: got '$2', expected '$3'"
-        failed=$((failed + 1))
-    fi
-}
-
-# expect_error WHAT MESSAGE COMMAND...: COMMAND must fail, saying MESSAGE.
-expect_error() {
-    local what=$1 message=$2
-    shift 2
-    local out
-    if out=$("$@" 2>&1); then
-        echo "FAIL: $what: succeeded"
-        failed=$((failed + 1))
-    elif [[ $out == *"$message"* ]]; then
-        passed=$((passed + 1))
-    else
-        echo "FAIL: $what: $out"
-        failed=$((failed + 1))
-    fi
-}
-
 cd "$MNT"
 
 # --- an empty filesystem
@@ -194,6 +132,33 @@ delete_open() {
         "$((${free_before% *} + 1)) $((${free_before#* } + 1))"
 }
 delete_open "$(ls)"
+
+# --- permissions
+(umask 027; : > masked; mkdir maskedd)
+expect "umask" "$(stat -c %a masked maskedd | tr '\n' ' ')" "640 750 "
+echo text > p.txt
+chmod 4751 p.txt
+expect "chmod" "$(stat -c '%a %F' p.txt)" "4751 regular file"
+echo more >> p.txt
+expect "a write clears the setuid bit" "$(stat -c %a p.txt)" "751"
+chmod 000 p.txt
+expect_error "no read permission" "Permission denied" cat p.txt
+chmod 400 p.txt
+expect "read permission" "$(head -1 p.txt)" "text"
+expect_error "no write permission" "Permission denied" bash -c 'echo x >> p.txt'
+expect_error "giving a file away" "Operation not permitted" chown 0 p.txt
+mkdir pd
+echo x > pd/f
+chmod 500 pd
+expect_error "adding to a read-only directory" "Permission denied" touch pd/g
+expect_error "removing from a read-only directory" "Permission denied" unlink pd/f
+chmod 600 pd
+expect_error "going through a directory without x" "Permission denied" cat pd/f
+expect "but its names can be read" "$(ls pd 2> /dev/null)" "f"
+chmod 2755 pd
+mkdir pd/sub
+expect "setgid is inherited" "$(stat -c %a pd/sub)" "2755"
+rm -rf p.txt pd masked maskedd
 
 # --- errors
 expect_error "missing file" "No such file" cat nope

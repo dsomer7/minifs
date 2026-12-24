@@ -106,13 +106,13 @@ static int write_inode(
 }
 
 
-static void init_inode(struct inode *in, uint32_t mode) {
+static void init_inode(struct inode *in, uint32_t mode, struct owner who) {
     struct fs_time t = now();
     *in = (struct inode){
         .mode = mode,
         .nlink = S_ISDIR(mode) ? 2 : 1,
-        .uid = getuid(),
-        .gid = getgid(),
+        .uid = who.uid,
+        .gid = who.gid,
         .atime = t,
         .mtime = t,
         .ctime = t,
@@ -121,13 +121,13 @@ static void init_inode(struct inode *in, uint32_t mode) {
 
 
 // Take a free inode from the inode bitmap, write a new inode there, and return its number
-static int alloc_inode(struct fs *fs, uint32_t mode) {
+static int alloc_inode(struct fs *fs, uint32_t mode, struct owner who) {
     int ino = bitmap_alloc(fs->disk, fs->sb.inode_bitmap, fs->sb.ninodes);
     if (ino < 0)
         return ino;
     fs->sb.free_inodes--;
     struct inode in;
-    init_inode(&in, mode);
+    init_inode(&in, mode, who);
     int ret = write_inode(fs, ino, &in);
     if (ret < 0) {
         bitmap_set(fs->disk, fs->sb.inode_bitmap, ino, 0);
@@ -238,7 +238,7 @@ int fs_format(struct disk *disk, struct fs_super *sb) {
     // The functions that do this need a struct fs.
     struct fs fs = {.disk = disk, .sb = *sb};
     struct inode root;
-    init_inode(&root, S_IFDIR | 0755);
+    init_inode(&root, S_IFDIR | 0755, (struct owner){getuid(), getgid()});
     ret = write_inode(&fs, FS_ROOT_INO, &root);
     if (ret == 0)
         ret = dir_add(&fs, FS_ROOT_INO, ".", FS_ROOT_INO);
@@ -594,6 +594,38 @@ int fs_truncate(
     return write_inode(fs, ino, &in);
 }
 
+
+// Change the permission bits, and leave the file type alone
+int fs_chmod(struct fs *fs, uint32_t ino, uint32_t mode) {
+    struct inode in;
+    int ret = read_inode(fs, ino, &in);
+    if (ret < 0)
+        return ret;
+    in.mode = (in.mode & S_IFMT) | (mode & 07777);
+    in.ctime = now();
+    return write_inode(fs, ino, &in);
+}
+
+
+// Change the owner and the group. Like chown(2): -1 means "leave it as it is"
+int fs_chown(
+    struct fs *fs,
+    uint32_t ino,
+    uint32_t uid,
+    uint32_t gid
+) {
+    struct inode in;
+    int ret = read_inode(fs, ino, &in);
+    if (ret < 0)
+        return ret;
+    if (uid != (uint32_t)-1)
+        in.uid = uid;
+    if (gid != (uint32_t)-1)
+        in.gid = gid;
+    in.ctime = now();
+    return write_inode(fs, ino, &in);
+}
+
 // Set the access and modification times. Like utimensat(2): tv == NULL
 // means "now" for both, and each one can be UTIME_NOW or UTIME_OMIT
 int fs_set_times(
@@ -843,9 +875,10 @@ void fs_release(struct fs *fs, uint32_t ino) {
 
 // Create a new file or directory (depending on 'mode') at 'path'
 int fs_create(
-    struct fs *fs, 
-    const char *path, 
-    uint32_t mode
+    struct fs *fs,
+    const char *path,
+    uint32_t mode,
+    struct owner who
 ) {
     char name[FS_NAME_MAX + 1];
     int dir = lookup_parent(fs, path, name);
@@ -854,10 +887,21 @@ int fs_create(
     if (dir_find(fs, dir, name) >= 0)
         return -EEXIST;
 
-    int ino = alloc_inode(fs, mode);
+    // In a directory with the setgid bit, new things get the directory's group,
+    // and new directories get the bit too
+    struct inode parent;
+    int ret = read_inode(fs, dir, &parent);
+    if (ret < 0)
+        return ret;
+    if (parent.mode & S_ISGID) {
+        who.gid = parent.gid;
+        if (S_ISDIR(mode))
+            mode |= S_ISGID;
+    }
+
+    int ino = alloc_inode(fs, mode, who);
     if (ino < 0)
         return ino;
-    int ret = 0;
     if (S_ISDIR(mode)) {    // a new directory starts with "." and ".."
         ret = dir_add(fs, ino, ".", ino);
         if (ret == 0)
@@ -906,8 +950,13 @@ int fs_link(struct fs *fs, const char *from, const char *to) {
 
 
 // Create a symbolic link at 'path': a small file whose data is the path it points to
-int fs_symlink(struct fs *fs, const char *target, const char *path) {
-    int ino = fs_create(fs, path, S_IFLNK | 0777);
+int fs_symlink(
+    struct fs *fs,
+    const char *target,
+    const char *path,
+    struct owner who
+) {
+    int ino = fs_create(fs, path, S_IFLNK | 0777, who);
     if (ino < 0)
         return ino;
     int ret = fs_write(fs, ino, target, strlen(target), 0);

@@ -110,12 +110,19 @@ static int minifs_read(
 }
 
 
+// The user who made the system call we're answering
+static struct owner caller(void) {
+    struct fuse_context *ctx = fuse_get_context();
+    return (struct owner){ctx->uid, ctx->gid};
+}
+
+
 static int minifs_create(
     const char *path, 
     mode_t mode, 
     struct fuse_file_info *fi
 ) {
-    int ino = fs_create(&fs, path, S_IFREG | (mode & 0777));
+    int ino = fs_create(&fs, path, S_IFREG | (mode & 07777), caller());
     if (ino < 0)
         return ino;
     fi->fh = ino;
@@ -147,6 +154,31 @@ static int minifs_truncate(
 }
 
 
+static int minifs_chmod(
+    const char *path,
+    mode_t mode,
+    struct fuse_file_info *fi
+) {
+    int ino = find_inode(path, fi);
+    if (ino < 0)
+        return ino;
+    return fs_chmod(&fs, ino, mode);
+}
+
+
+static int minifs_chown(
+    const char *path,
+    uid_t uid,
+    gid_t gid,
+    struct fuse_file_info *fi
+) {
+    int ino = find_inode(path, fi);
+    if (ino < 0)
+        return ino;
+    return fs_chown(&fs, ino, uid, gid);
+}
+
+
 static int minifs_utimens(
     const char *path, 
     const struct timespec tv[2], 
@@ -160,7 +192,7 @@ static int minifs_utimens(
 
 
 static int minifs_mkdir(const char *path, mode_t mode) {
-    int ino = fs_create(&fs, path, S_IFDIR | (mode & 0777));
+    int ino = fs_create(&fs, path, S_IFDIR | (mode & 07777), caller());
     return ino < 0 ? ino : 0;
 }
 
@@ -171,7 +203,7 @@ static int minifs_link(const char *from, const char *to) {
 
 
 static int minifs_symlink(const char *target, const char *path) {
-    return fs_symlink(&fs, target, path);
+    return fs_symlink(&fs, target, path, caller());
 }
 
 
@@ -232,6 +264,8 @@ static const struct fuse_operations minifs_ops = {
     .create   = minifs_create,
     .write    = minifs_write,
     .truncate = minifs_truncate,
+    .chmod    = minifs_chmod,
+    .chown    = minifs_chown,
     .utimens  = minifs_utimens,
     .mkdir    = minifs_mkdir,
     .link     = minifs_link,
@@ -273,6 +307,7 @@ int main(int argc, char *argv[]) {
     struct fuse_args args = FUSE_ARGS_INIT(argc, argv);
     fuse_opt_parse(&args, NULL, NULL, take_arg);
     fuse_opt_add_arg(&args, "-s");  // one thread
+    fuse_opt_add_arg(&args, "-odefault_permissions");  // the kernel checks modes and owners
     if (image == NULL) {
         fprintf(stderr, "usage: %s IMAGE MOUNTPOINT [options]\n", argv[0]);
         return 1;

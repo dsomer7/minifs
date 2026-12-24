@@ -82,6 +82,11 @@ struct fs {
     uint32_t *open_count;   // for every inode, how many times it's open right now
 };
 
+// Who is asking: the owner of anything they create
+struct owner {
+    uint32_t uid, gid;
+};
+
 // All functions that can fail return a negative errno, like FUSE wants
 int fs_format(struct disk *disk, struct fs_super *sb);
 int fs_mount(struct fs *fs, struct disk *disk);
@@ -95,10 +100,12 @@ int fs_stat(struct fs * fs, uint32_t ino, struct stat *st);
 int fs_read(struct fs * fs, uint32_t ino, void *buf, size_t size, off_t offset);
 int fs_write(struct fs *fs, uint32_t ino, const void *buf, size_t size, off_t offset);
 int fs_truncate(struct fs *fs, uint32_t ino, uint64_t size);
+int fs_chmod(struct fs *fs, uint32_t ino, uint32_t mode);
+int fs_chown(struct fs *fs, uint32_t ino, uint32_t uid, uint32_t gid);
 int fs_set_times(struct fs *fs, uint32_t ino, const struct timespec tv[2]);
-int fs_create(struct fs *fs, const char *path, uint32_t mode);
+int fs_create(struct fs *fs, const char *path, uint32_t mode, struct owner who);
 int fs_link(struct fs *fs, const char *from, const char *to);
-int fs_symlink(struct fs *fs, const char *target, const char *path);
+int fs_symlink(struct fs *fs, const char *target, const char *path, struct owner who);
 int fs_readlink(struct fs *fs, uint32_t ino, char *buf, size_t size);
 int fs_unlink(struct fs *fs, const char *path);
 int fs_rmdir(struct fs *fs, const char *path);

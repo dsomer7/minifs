@@ -18,6 +18,7 @@ build:
 
 test: all
 	./tests/run.sh
+	./tests/users.sh
 
 clean:
 	rm -rf build
