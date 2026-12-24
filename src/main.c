@@ -11,6 +11,7 @@ static struct disk disk;
 static struct fs fs;
 static const char *image; // the disk image's path, from the command line
 static int hard_remove;   // -o hard_remove: don't let libfuse hide deleted files
+static enum atime_mode atime = ATIME_RELATIVE;  // -o strictatime or -o noatime
 
 static void *minifs_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
 {
@@ -71,7 +72,7 @@ static int minifs_readdir(
                 filler(buf, des[i].name, NULL, 0, 0);
         }
     }
-    return n < 0 ? n : 0;
+    return n < 0 ? n : fs_accessed(&fs, ino);
 }
 
 
@@ -106,7 +107,11 @@ static int minifs_read(
     struct fuse_file_info *fi
 ) {
     (void)path;
-    return fs_read(&fs, fi->fh, buf, size, offset);
+    int n = fs_read(&fs, fi->fh, buf, size, offset);
+    if (n < 0)
+        return n;
+    int ret = fs_accessed(&fs, fi->fh);
+    return ret < 0 ? ret : n;
 }
 
 
@@ -211,7 +216,8 @@ static int minifs_readlink(const char *path, char *buf, size_t size) {
     int ino = fs_lookup(&fs, path);
     if (ino < 0)
         return ino;
-    return fs_readlink(&fs, ino, buf, size);
+    int ret = fs_readlink(&fs, ino, buf, size);
+    return ret < 0 ? ret : fs_accessed(&fs, ino);
 }
 
 
@@ -299,6 +305,14 @@ static int take_arg(
         hard_remove = 1;
         return 0;
     }
+    if (key == FUSE_OPT_KEY_OPT && strcmp(arg, "strictatime") == 0) {
+        atime = ATIME_STRICT;
+        return 0;
+    }
+    if (key == FUSE_OPT_KEY_OPT && strcmp(arg, "noatime") == 0) {
+        atime = ATIME_NEVER;
+        return 0;
+    }
     return 1;
 }
 
@@ -320,6 +334,7 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "%s: %s\n", image, strerror(-ret));
         return 1;
     }
+    fs.atime = atime;
     if (fs.unclean)
         fprintf(stderr, "%s: was not unmounted cleanly; "
                         "free counts may be wrong\n", image);

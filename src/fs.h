@@ -75,11 +75,18 @@ struct fs_dirent {
 _Static_assert(sizeof(struct fs_dirent) == FS_DIRENT_SIZE, "a directory entry must be exactly 64 bytes");
 
 // ---------- In memory ----------
+// When reading a file updates its access time
+enum atime_mode {
+    ATIME_RELATIVE,     // only if it's older than the last change, or than a day
+    ATIME_STRICT,       // always
+    ATIME_NEVER,
+};
 struct fs {
     struct disk *disk;
     struct fs_super sb;     // the superblock, kept in memory while mounted
     int unclean;            // 1 if the last mount didn't end with fs_destroy
     uint32_t *open_count;   // for every inode, how many times it's open right now
+    enum atime_mode atime;
 };
 
 // Who is asking: the owner of anything they create
@@ -98,6 +105,7 @@ int fs_open(struct fs *fs, uint32_t ino);
 void fs_release(struct fs *fs, uint32_t ino);
 int fs_stat(struct fs * fs, uint32_t ino, struct stat *st);
 int fs_read(struct fs * fs, uint32_t ino, void *buf, size_t size, off_t offset);
+int fs_accessed(struct fs *fs, uint32_t ino);
 int fs_write(struct fs *fs, uint32_t ino, const void *buf, size_t size, off_t offset);
 int fs_truncate(struct fs *fs, uint32_t ino, uint64_t size);
 int fs_chmod(struct fs *fs, uint32_t ino, uint32_t mode);

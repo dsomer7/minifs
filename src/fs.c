@@ -529,6 +529,30 @@ int fs_read(
 }
 
 
+// 1 if time 'a' is later than time 'b'
+static int is_later(struct fs_time a, struct fs_time b) {
+    return a.sec > b.sec || (a.sec == b.sec && a.nsec > b.nsec);
+}
+
+
+// Somebody read the contents of inode 'ino': update its access time, if fs->atime says so
+int fs_accessed(struct fs *fs, uint32_t ino) {
+    if (fs->atime == ATIME_NEVER)
+        return 0;
+    struct inode in;
+    int ret = read_inode(fs, ino, &in);
+    if (ret < 0)
+        return ret;
+    struct fs_time t = now();
+    if (fs->atime == ATIME_RELATIVE
+        && is_later(in.atime, in.mtime) && is_later(in.atime, in.ctime)
+        && t.sec - in.atime.sec < 24 * 60 * 60)
+        return 0;   // it already says "read since the last change", and that's recent enough
+    in.atime = t;
+    return write_inode(fs, ino, &in);
+}
+
+
 int fs_write(
     struct fs *fs,
     uint32_t ino,
@@ -1033,6 +1057,17 @@ int fs_rmdir(struct fs *fs, const char *path) {
 }
 
 
+// Something about inode 'ino' changed that isn't in the inode itself: its name
+static int set_ctime(struct fs *fs, uint32_t ino) {
+    struct inode in;
+    int ret = read_inode(fs, ino, &in);
+    if (ret < 0)
+        return ret;
+    in.ctime = now();
+    return write_inode(fs, ino, &in);
+}
+
+
 // 1 if directory 'dir' is directory 'ino' or lies anywhere below it, 0 if not.
 // Follows ".." up to the root
 static int is_inside(struct fs *fs, uint32_t dir, uint32_t ino) {
@@ -1151,14 +1186,20 @@ int fs_rename(
         ret = dir_add(fs, new_dir, new_name, ino);
     if (ret == 0)
         ret = dir_set(fs, old_dir, old_name, exchange ? target : 0);
+    if (ret == 0)
+        ret = set_ctime(fs, ino);
     if (ret == 0 && is_dir)
         ret = change_parent(fs, ino, old_dir, new_dir);
     if (ret < 0 || target == 0)
         return ret;
 
     // What happens to the thing that had the new name?
-    if (exchange)
-        return target_is_dir ? change_parent(fs, target, new_dir, old_dir) : 0;
+    if (exchange) {
+        ret = set_ctime(fs, target);
+        if (ret == 0 && target_is_dir)
+            ret = change_parent(fs, target, new_dir, old_dir);
+        return ret;
+    }
     if (!target_is_dir)
         return drop_link(fs, target);
     free_inode(fs, target);

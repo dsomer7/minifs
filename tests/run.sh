@@ -160,6 +160,39 @@ mkdir pd/sub
 expect "setgid is inherited" "$(stat -c %a pd/sub)" "2755"
 rm -rf p.txt pd masked maskedd
 
+# --- times
+# changed FILE COMMAND...: run COMMAND, and say which times of FILE it changed: a, m or c.
+changed() {
+    local file=$1 before after
+    shift
+    before=($(stat -c '%.9X %.9Y %.9Z' "$file"))
+    sleep 0.01
+    "$@" > /dev/null
+    after=($(stat -c '%.9X %.9Y %.9Z' "$file"))
+    [ "${before[0]}" = "${after[0]}" ] || printf a
+    [ "${before[1]}" = "${after[1]}" ] || printf m
+    [ "${before[2]}" = "${after[2]}" ] || printf c
+}
+mkdir t t2
+echo x > t/f
+ln t/f watch # a second name, to find the inode again after a rename
+expect "reading" "$(changed watch cat t/f)" "a"
+expect "reading again" "$(changed watch cat t/f)" ""
+expect "writing" "$(changed watch bash -c 'echo y >> t/f')" "mc"
+expect "reading after a write" "$(changed watch cat t/f)" "a"
+expect "chmod changes ctime" "$(changed watch chmod 600 t/f)" "c"
+expect "linking" "$(changed watch ln t/f t/g)" "c"
+expect "renaming" "$(changed watch mv t/f t/h)" "c"
+expect "unlinking" "$(changed watch rm t/g)" "c"
+expect "a directory, when a file is created" "$(changed t touch t/new)" "mc"
+expect "but not when one is written" "$(changed t bash -c 'echo z >> t/new')" ""
+expect "listing" "$(changed t ls t)" "a"
+mkdir t/sub
+before=$(stat -c %.9Y t/sub)
+mv t/sub t2
+expect "moving a directory keeps its mtime" "$(stat -c %.9Y t2/sub)" "$before"
+rm -r t t2 watch
+
 # --- errors
 expect_error "missing file" "No such file" cat nope
 expect_error "file as a directory" "Not a directory" cat a.txt/x
@@ -193,7 +226,7 @@ dotdot() {
 }
 expect "clean after unmount" "$(state)" "1"
 expect "dot-dot on the disk" "$(dotdot "$sub_ino")" "$keep_ino"
-mount_fs
+mount_fs -o strictatime
 cd "$MNT"
 expect "mounted state" "$(state)" "2"
 expect "no warning" "$(grep -c 'not unmounted cleanly' "$LOG")" "0"
@@ -203,12 +236,16 @@ expect "data survives" "$(md5sum < keep/sub/data.txt)" "$(seq 10000 | md5sum)"
 expect "times survive" "$(stat -c %Y keep/sub/data.txt)" "1622505600"
 expect "links survive" "$(stat -c %h keep)" "3"
 expect "free counts survive" "$(stat -f -c '%f %d' .)" "$free_before"
+expect "strictatime" "$(changed keep/sub/data.txt cat keep/sub/data.txt)" "a"
+expect "every time" "$(changed keep/sub/data.txt cat keep/sub/data.txt)" "a"
 
 # --- without libfuse's hidden files
 unmount_fs
-mount_fs -o hard_remove
+mount_fs -o hard_remove,noatime
 cd "$MNT"
 delete_open "$(ls)"
+echo x > f
+expect "noatime" "$(changed f cat f)" ""
 
 # --- a failed mount leaves the image as it was
 unmount_fs
